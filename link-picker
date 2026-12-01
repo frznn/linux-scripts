@@ -306,6 +306,14 @@ open_private() {
   done
 }
 
+# The browser inherits this process's working directory, and a Chromium-family
+# browser cannot use one that was deleted: its client sends the directory to the
+# running browser with the URL, so when getcwd fails it sends nothing, tries to
+# become the browser itself, finds the profile locked and aborts, and no tab
+# opens. Move somewhere that exists, but only when the directory is really gone,
+# so a live one is never changed.
+pwd -P >/dev/null 2>&1 || cd "$HOME" 2>/dev/null || cd /
+
 read -ra cmd <<<"${B_CMD[$i]}"
 case "${B_FAMILY[$i]}" in
   chromium)

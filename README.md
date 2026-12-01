@@ -127,6 +127,8 @@ suppresses the desktop notification, for callers that report for themselves (`up
 
 Per-click browser/profile chooser for opening links. Registers as the default web browser, then prompts for a browser and one of its profiles via `yad`. Each profile list ends with **Guest** (Chromium-family browsers) or **Private** (Firefox-family); when a Firefox-family browser is already running, its list offers **Running window** and **Private**.
 
+The browser starts in the picker's working directory, which it inherits from whatever opened the link. If that directory has been deleted (an editor started from a worktree that has since been removed, say), the picker first changes to `$HOME`, or `/` if that fails: a Chromium-family browser cannot hand a URL to its running instance from a deleted directory, and aborts without opening a tab. A directory that still exists is left as it is.
+
 ### Dependencies
 
 - `yad` (GTK dialog)
