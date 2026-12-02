@@ -34,6 +34,21 @@ source and is never counted as up to date.
 Exit codes: `0` nothing pending (even if a check failed) or applied · `10` pending, not applied ·
 `1` an apply failed.
 
+### Click-to-update notification
+
+The `--notify` notification can be made clickable: a click opens a terminal running `update-all`
+on the cached results, at the usual prompt. The terminal is never guessed — set it in
+`~/.config/update-all/terminal` (the first line that is not blank or a `#` comment) or in
+`$UPDATE_ALL_TERMINAL`, which wins. It must take the command to run as trailing arguments:
+
+```bash
+mkdir -p ~/.config/update-all
+echo 'gnome-terminal --' > ~/.config/update-all/terminal   # or: cosmic-term --, terminator -x, konsole -e
+```
+
+With no terminal configured, or the configured one not installed, the notification has no click
+action and ends `Run: update-all` instead of `Click this notification to update`.
+
 ### Install
 
 ```bash

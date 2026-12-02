@@ -54,11 +54,17 @@
 #     is installed and names the blocking packages. Output: ~/.cache/update-all/apt-last.log.
 #   * npm targets are ENGINE-AWARE: the newest version whose engines.node your
 #     node actually satisfies, not blindly @latest (node 20 cannot run npm 12).
-#   * The --notify notification is CLICKABLE: clicking its body runs update-all
-#     in a terminal, where the usual prompt then decides what gets applied.
-#     Dismissing it with the X applies nothing. It stays clickable until a later
-#     check replaces it or finds nothing pending, which closes it.
-#     See send_notification().
+#   * The --notify notification is CLICKABLE when a terminal is configured:
+#     clicking its body runs update-all in that terminal, where the usual prompt
+#     then decides what gets applied. Dismissing it with the X applies nothing.
+#     It stays clickable until a later check replaces it or finds nothing
+#     pending, which closes it. See send_notification().
+#   * TERMINAL: $UPDATE_ALL_TERMINAL, else the first line of
+#     ~/.config/update-all/terminal ('#' comments and blank lines skipped) —
+#     a command that takes the command to run as trailing arguments, e.g.
+#     `gnome-terminal --`, `cosmic-term --` or `terminator -x`. Nothing is
+#     guessed: with none configured, or the configured one not installed, the
+#     notification has no click action and says "Run: update-all" instead.
 #   * The notification collapses families that share a '-'-delimited prefix
 #     ("cosmic-panel", "cosmic-comp", ... -> "cosmic-* x7") so one big family
 #     cannot push every other name past the "+N more" cut. See group_names().
@@ -80,7 +86,11 @@ NOTIFY_ACTION=true  # arm the click-to-run action on the notification
 NOTIFY_UNIT=update-all-notify   # transient user unit it lives in
 # Terminal the click action opens. It must take the command to run as trailing
 # arguments; the value is word-split on purpose so flags can be included.
-UPDATE_ALL_TERMINAL="${UPDATE_ALL_TERMINAL:-cosmic-term --}"
+# Configured only — the variable, else the file (see load_terminal). There is no
+# default: a guessed terminal that is not installed is a click that silently
+# does nothing, so an unconfigured host gets a notification that promises none.
+UPDATE_ALL_TERMINAL="${UPDATE_ALL_TERMINAL:-}"
+TERMINAL_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/update-all/terminal"
 ALL_SOURCES=(apt flatpak npm manual)
 # ESSENTIALS: one name per line, '#' comments, blank lines ignored. Globs work
 # ('linux-*'), matching is case-insensitive, and 'source:name' restricts an
@@ -305,11 +315,47 @@ notify_lines() {  # one line per pending source, naming what will change
   done
 }
 
+# Fills UPDATE_ALL_TERMINAL from TERMINAL_FILE when the variable is unset: the
+# first line that is neither blank nor a '#' comment. Read as text, never sourced.
+load_terminal() {
+  [[ -n "$UPDATE_ALL_TERMINAL" || ! -r "$TERMINAL_FILE" ]] && return 0
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"       # trim leading whitespace
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    UPDATE_ALL_TERMINAL="${line%"${line##*[![:space:]]}"}"   # and trailing
+    return 0
+  done < "$TERMINAL_FILE"
+}
+
+# How the clickable notification is sent, or nothing when it cannot be:
+#   notify-send  — libnotify >= 0.8, which has --action and --print-id;
+#   gdbus        — older notify-send (0.7.9 on Ubuntu 22.04 rejects -p and -A and
+#                  shows nothing at all), so the notification is sent over D-Bus
+#                  with gdbus and the click is read from the signals with dbus-monitor.
+click_sender() {
+  local help
+  help=$(notify-send --help 2>&1)
+  if [[ "$help" == *--action* && "$help" == *--print-id* ]]; then echo notify-send; return 0; fi
+  command -v gdbus >/dev/null 2>&1 && command -v dbus-monitor >/dev/null 2>&1 \
+    && { echo gdbus; return 0; }
+  return 1
+}
+
 action_available() {  # can the notification be made clickable?
   $NOTIFY_ACTION || return 1
+  load_terminal
+  [[ -n "$UPDATE_ALL_TERMINAL" ]] || return 1
   command -v systemd-run >/dev/null 2>&1 || return 1
   command -v "${UPDATE_ALL_TERMINAL%% *}" >/dev/null 2>&1 || return 1
+  click_sender >/dev/null || return 1
   return 0
+}
+
+gvariant_str() {  # $1 as a GVariant string literal, for gdbus call's arguments
+  local s="${1//\\/\\\\}"
+  s="${s//\'/\\\'}"
+  printf "'%s'" "$s"
 }
 
 # Ends the listener of the previous notification, which closes that notification
@@ -331,7 +377,7 @@ notify_plain() {  # fire-and-forget: no action, nothing left running
 }
 
 send_notification() {  # $1 summary, $2 body; the closing hint is added here
-  local summary="$1" body="$2" disp bus plain
+  local summary="$1" body="$2" disp bus plain sender waiter
   command -v notify-send >/dev/null 2>&1 || return 0
   disp="${DISPLAY:-:0}"
   bus="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
@@ -341,33 +387,90 @@ Run: update-all"
   retire_notification
 
   if ! action_available; then notify_plain "$disp" "$bus" "$summary" "$plain"; return 0; fi
+  sender=$(click_sender)
 
   # cosmic-notifications draws NO action buttons — it advertises `actions` in
   # GetCapabilities and then ignores the labels — but it DOES deliver
   # ActionInvoked when the notification body is clicked, firing the first action.
-  # So a single action named `default` means "click the notification to run this",
-  # while the X still dismisses without firing anything.
+  # GNOME Shell does the same for an action named `default` and draws no button
+  # for it. So a single action named `default` means "click the notification to
+  # run this", while the X still dismisses without firing anything.
   #
-  # The click only works while the `notify-send` that sent the notification is
-  # still waiting, and the notification never expires (-t 0). So:
+  # The click only works while something that sent the notification is still
+  # waiting for it, and the notification never expires (-t 0). So:
   #   * the waiter gets a unit of its own, with no time limit: when ExecStart of
   #     the check returns, systemd kills the rest of that service cgroup, so a
   #     plain background child would die with it;
   #   * whatever stops that unit (the next check, logout) also closes the
-  #     notification. -p prints the id to close first, and stdbuf makes it
-  #     readable while notify-send is still waiting.
-  # cosmic-term DOUBLE-FORKS and returns in ~5 ms, so a terminal started inside
-  # this unit is killed by the cgroup teardown the instant the waiter exits — it
-  # never draws. It therefore goes into a unit of its own with KillMode=process.
-  # That property must NOT be put on the waiter: stopping it would then leave its
-  # notify-send behind.
-  # systemd-run expands ${NAME} in the command it is given: no braces in there.
-  # $4 (the terminal) is unquoted on purpose — it carries its own arguments.
+  #     notification, by the id the waiter read when it sent it.
+  # The waiter reads two lines from fd 3 — the notification's id, then the action
+  # or a close — and both senders below feed it that way:
+  #   * notify-send: -p prints the id and stdbuf makes it readable while
+  #     notify-send waits; it prints the action's name on a click, nothing on a
+  #     close (read then fails and the waiter exits).
+  #   * gdbus + dbus-monitor: the monitor starts first, so no signal can be
+  #     missed; Notify's reply "(uint32 N,)" gives the id; the loop turns
+  #     ActionInvoked "default" for that id into "default" and
+  #     NotificationClosed for it into an exit.
+  # A terminal that DOUBLE-FORKS (cosmic-term returns in ~5 ms; terminator hands
+  # over to a running instance) started inside this unit is killed by the cgroup
+  # teardown the instant the waiter exits — it never draws. It therefore goes
+  # into a unit of its own with KillMode=process. That property must NOT be put
+  # on the waiter: stopping it would then leave its notify-send behind.
+  # systemd-run expands ${NAME} and %-specifiers in the command it is given: no
+  # braces and no % in the waiter. $4 (the terminal) is unquoted on purpose — it
+  # carries its own arguments.
+  if [[ "$sender" == notify-send ]]; then
+    waiter='
+         exec 3< <(exec stdbuf -oL notify-send -a "update-all" -i software-update-available \
+                     -t 0 -p -A "default=$3" "$1" "$2")'
+  else
+    # $1 $2 $3 arrive here as GVariant literals, quoted by gvariant_str below.
+    # dbus-monitor, not `gdbus monitor --dest`: on GNOME the name is owned by a
+    # relay (org.gnome.Shell.Notifications, a gjs process) while the signals come
+    # from gnome-shell itself, a different sender, which --dest filters out. So
+    # the match is on interface and path. Its output is one header line per
+    # message ("signal … member=ActionInvoked") then one line per argument
+    # ("uint32 4", "string "default""), read as a small state machine. Its case
+    # patterns carry a leading "(": inside <( ) bash 5.1 otherwise takes a
+    # pattern's ")" as the end of the substitution and fails to parse.
+    waiter=$(cat <<'EOW'
+         exec 4< <(exec stdbuf -oL dbus-monitor --session \
+                     "type='signal',interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications'")
+         id=$(gdbus call --session --dest org.freedesktop.Notifications \
+                --object-path /org/freedesktop/Notifications \
+                --method org.freedesktop.Notifications.Notify \
+                "update-all" 0 "software-update-available" "$1" "$2" "[\"default\", $3]" "{}" 0 \
+              | sed -n "s/.*uint32 \([0-9]*\).*/\1/p")
+         [ -n "$id" ] || exit 0
+         exec 3< <(
+           echo "$id"
+           m=
+           while read -r line <&4; do
+             case $line in
+               (*member=ActionInvoked) m=act ;;
+               (*member=NotificationClosed) m=close ;;
+               ("uint32 $id")
+                 case $m in (close) exit 0 ;; (act) m=ours ;; (*) m= ;; esac ;;
+               ('string "default"')
+                 [ "$m" = ours ] && { echo default; exit 0; }
+                 m= ;;
+               (*) m= ;;
+             esac
+           done)
+EOW
+)
+    summary=$(gvariant_str "$summary")
+  fi
+  local click_body="$body
+
+Click this notification to update  ·  or run: update-all" label="Update now"
+  if [[ "$sender" == gdbus ]]; then
+    click_body=$(gvariant_str "$click_body"); label=$(gvariant_str "$label")
+  fi
   if systemd-run --user --quiet --collect --unit="$NOTIFY_UNIT" \
        --setenv=DISPLAY="$disp" --setenv=DBUS_SESSION_BUS_ADDRESS="$bus" \
-       bash -c '
-         exec 3< <(exec stdbuf -oL notify-send -a "update-all" -i software-update-available \
-                     -t 0 -p -A "default=$3" "$1" "$2")
+       bash -c "$waiter"'
          read -r id <&3 || exit 0
          trap "timeout 5 gdbus call --session --dest org.freedesktop.Notifications \
                  --object-path /org/freedesktop/Notifications \
@@ -378,14 +481,12 @@ Run: update-all"
          exec systemd-run --user --quiet --collect --property=KillMode=process \
               --description="update-all (from notification)" \
               $4 bash -lc "$5"
-       ' "$NOTIFY_UNIT" "$summary" "$body
-
-Click this notification to update  ·  or run: update-all" "Update now" "$UPDATE_ALL_TERMINAL" \
+       ' "$NOTIFY_UNIT" "$summary" "$click_body" "$label" "$UPDATE_ALL_TERMINAL" \
          'update-all --cached; printf "\n[finished — press enter to close] "; read -r _'
   then return 0; fi
   # transient unit refused (no user manager, name taken, …) — still notify, with
   # no promise of a click
-  notify_plain "$disp" "$bus" "$summary" "$plain"
+  notify_plain "$disp" "$bus" "$1" "$plain"
 }
 
 # ── results cache ────────────────────────────────────────────────────────────
