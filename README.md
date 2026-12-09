@@ -34,6 +34,10 @@ source and is never counted as up to date.
 Exit codes: `0` nothing pending (even if a check failed) or applied · `10` pending, not applied ·
 `1` an apply failed.
 
+### Pending reboot
+
+On Debian-family systems an upgrade can leave `/var/run/reboot-required` behind (with the packages that asked in `/var/run/reboot-required.pkgs`). `update-all` then ends its run with `Reboot required — <packages>`, adds the same line to the `--notify` notification, and — when nothing is pending — sends a "Reboot required" notification of its own. Without the file it says nothing. `UPDATE_ALL_REBOOT_FILE` and `UPDATE_ALL_REBOOT_PKGS` override the two paths.
+
 ### Click-to-update notification
 
 The `--notify` notification can be made clickable: a click opens a terminal running `update-all`
