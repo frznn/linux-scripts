@@ -4,18 +4,15 @@ Useful scripts for Linux.
 
 ## update-all
 
-One report for every update source on this box — **APT**, **Flatpak** (user *and* system scope,
-apps and runtimes/extensions alike, all named), **global npm** packages, and software **installed by
-hand** that none of those will ever offer: `.deb`s with no apt repo (Discord, Proton Mail) and tools
-no package manager tracks (`claude` / `codex` / `grok`). Checking is read-only and needs no privileges; applying is always explicit.
+One report for every update source on this box: **APT**, **Flatpak** (user *and* system scope, apps and runtimes/extensions alike, all named), **global npm** packages, and your **custom installs**, everything none of those will ever offer, listed in [one file of yours](#custom-installs). Checking is read-only and needs no privileges; applying is always explicit.
 Only a source with something to report is shown (pending updates, a failed check, or an unsupported
 npm global); when there is none, the output is the closing "Everything is up to date." line.
 
-Sources: `apt` · `flatpak` · `npm` · `manual`
+Sources: `apt` · `flatpak` · `npm` · `custom`
 
 ```bash
 update-all                  # check everything, show how to apply, then prompt
-update-all npm manual       # only these sources (still prompts)
+update-all npm custom       # only these sources (still prompts)
 update-all --notify         # check + desktop notification; never prompts
 update-all --full           # don't truncate long lists
 update-all --cached         # replay the last check's results, however old (no re-check)
@@ -64,7 +61,7 @@ For a daily check + notification, a **user** systemd timer (no root — the chec
 ```ini
 # ~/.config/systemd/user/update-all.service
 [Unit]
-Description=Check for pending updates (apt, flatpak, npm, manual) and notify
+Description=Check for pending updates (apt, flatpak, npm, custom) and notify
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/update-all --notify
@@ -86,19 +83,24 @@ WantedBy=timers.target
 systemctl --user daemon-reload && systemctl --user enable --now update-all.timer
 ```
 
-### The `manual` source
+### Custom installs
 
-One group, one pending list and one apply step for everything installed by hand. Each entry has its
-own upstream version lookup and its own installer, so applying the group runs `sudo` for the `.deb`s.
+A `.deb` downloaded by hand, a release binary, a tool with its own updater: no package manager will ever report an update for these. List them in `~/.config/update-all/custom.sh` (or the file `$UPDATE_ALL_CUSTOM` names), a bash file with two functions per entry, as long as they need to be:
 
-Packages installed from a downloaded `.deb` with no repo behind them (here: Discord, Proton Mail)
-are invisible to `apt list --upgradable` forever — `apt-cache policy` shows the candidate equal to
-what is installed. Each needs its own upstream version oracle: Discord delegates to
-`update-discord --check --no-notify` (one place for that logic), Proton Mail reads upstream's
-`version.json`. Applying verifies Proton's published SHA512 before `dpkg -i` — which guards a
-truncated download, not a compromised feed, since URL and checksum come from the same place.
+```bash
+mytool.check() { … }                  # prints "old → new" when an update is pending, nothing when not
+mytool.apply() { mytool update; }     # installs it
+```
 
-Find new `.deb`s of that class with:
+Start from the template, which holds the full contract, the helpers available and two worked entries:
+
+```bash
+mkdir -p ~/.config/update-all && cp custom.example.sh ~/.config/update-all/custom.sh
+```
+
+A check that returns non-zero is listed as `check failed`, with the line it printed as the reason; so is a file with a syntax error, or an entry missing one of its two functions. The daily timer runs the checks, so they must not prompt or hang. Without the file, the source has nothing to check.
+
+Find `.deb`s that apt will never update, the usual candidates, with:
 
 ```bash
 comm -23 <(dpkg-query -W -f='${Package}\n' | sort) \
@@ -123,18 +125,6 @@ It also flags globals whose *installed* version already violates its engines. Th
 npm itself is resolved via `~/.nvm/alias/default` with its own `bin/` prepended to `PATH`. Without
 that, a systemd unit's bare `PATH` picks the distro `npm`/`node` and the check reports "up to date"
 with an empty `/usr` prefix — a silent false negative.
-
-### codex
-
-Installed here as the GitHub release package, so `codex update` bails with "Could not detect the Codex
-installation method". The package, not the lone binary, because codex runs no tools without the
-`codex-code-mode-host` it ships beside `bin/codex`. `update-all` fetches
-`codex-package-x86_64-unknown-linux-musl.tar.gz` from the latest release and checks its sha256
-against both the API digest and `codex-package_SHA256SUMS`. It refuses absolute, `..` or escaping-link
-entries, and checks that the host is present and that `--version` runs. It extracts into
-`~/.codex/packages/standalone/releases/<version>-<target>/` and moves `current` there. The previous
-release stays for rollback (`ln -sfn <previous> ~/.codex/packages/standalone/current`); older ones
-are pruned. `~/.local/bin/codex` links to `current/bin/codex`.
 
 ## update-discord
 

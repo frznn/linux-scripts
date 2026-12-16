@@ -4,16 +4,16 @@
 #
 # One place to see — and then choose to apply — pending updates across every
 # package manager on this box: APT, Flatpak (user + system), global npm
-# packages, and software installed by hand that none of those will ever offer:
-# .debs with no apt repo (discord / proton-mail) and tools outside every
-# manager (claude / codex / grok).
+# packages, and the custom installs none of those will ever offer (a .deb with
+# no apt repo, a tool with its own updater), which you list in custom.sh — see
+# CUSTOM INSTALLS below.
 #
 # An optional essentials file names the software you want called out on its
 # own, pulled up out of whichever source it came from — see ESSENTIALS below.
 #
 # USAGE
 #   update-all                  # check everything, show how to apply, then prompt
-#   update-all npm manual       # only these sources (still prompts)
+#   update-all npm custom       # only these sources (still prompts)
 #   update-all --notify         # check + desktop notification (names what is pending)
 #   update-all --cached         # reuse the last check's results, however old (what a
 #                               # click on the notification runs) — no re-check
@@ -22,7 +22,7 @@
 #   update-all --only-new       # with --notify: notify only if the pending set changed
 #   update-all --no-action      # with --notify: don't arm the click-to-run action
 #
-#   Sources: apt  flatpak  npm  manual   (default: all)
+#   Sources: apt  flatpak  npm  custom   (default: all)
 #
 # Only a source with something to report gets a group: pending updates, a failed
 # check, or a warning. With none, the output is the closing line alone.
@@ -41,6 +41,11 @@
 #
 # FAILED CHECKS: a lookup that gets no answer (network down, tool error) is
 # listed as "check failed" under its source, never counted as up to date.
+#
+# CUSTOM INSTALLS: ~/.config/update-all/custom.sh (or $UPDATE_ALL_CUSTOM) is a
+# bash file with two functions per entry: `<name>.check` prints "old → new" when
+# an update is pending, `<name>.apply` installs it. custom.example.sh is a
+# template. Without the file the source has nothing to check.
 #
 # EXIT CODES
 #   0  nothing pending (even if a check failed), or everything applied
@@ -97,18 +102,14 @@ NOTIFY_UNIT=update-all-notify   # transient user unit it lives in
 # does nothing, so an unconfigured host gets a notification that promises none.
 UPDATE_ALL_TERMINAL="${UPDATE_ALL_TERMINAL:-}"
 TERMINAL_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/update-all/terminal"
-ALL_SOURCES=(apt flatpak npm manual)
+ALL_SOURCES=(apt flatpak npm custom)
+CUSTOM_FILE="${UPDATE_ALL_CUSTOM:-${XDG_CONFIG_HOME:-$HOME/.config}/update-all/custom.sh}"
 # ESSENTIALS: one name per line, '#' comments, blank lines ignored. Globs work
 # ('linux-*'), matching is case-insensitive, and 'source:name' restricts an
 # entry to one source ('apt:code'). Names are the ones this script prints.
 ESSENTIALS_FILE="${UPDATE_ALL_ESSENTIALS:-${XDG_CONFIG_HOME:-$HOME/.config}/update-all/essentials}"
 ESSENTIAL_PATTERNS=()
 NET_TIMEOUT=90
-# Claude Code's native install publishes parallel release channels ("stable" is
-# deliberately behind "latest") and records nowhere which one it is on, so this
-# has to be an assumption — kept here, in one word, rather than buried inside a
-# checker. Set CLAUDE_CHANNEL=stable if this box is ever switched over.
-CLAUDE_CHANNEL="${CLAUDE_CHANNEL:-latest}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/update-all"
 CACHE_FILE="$CACHE_DIR/pending"       # the last check's results — save_cache() / replay_cache()
 CACHE_TTL="${UPDATE_ALL_CACHE_TTL:-3600}"   # seconds a cached result is reused without asking
@@ -116,8 +117,8 @@ USE_CACHE=auto                        # auto (within CACHE_TTL) | always (--cach
 FROM_CACHE=false
 CACHED_AT=0
 CACHED_SOURCES=()
-# $0 is usually the ~/.local/bin symlink — resolve it so sibling scripts in the
-# repo (update-discord) are found no matter how update-all was invoked.
+# $0 is usually the ~/.local/bin symlink — resolve it so a custom.sh entry can
+# find sibling scripts in the repo (update-discord) however this was invoked.
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
 
 for arg in "$@"; do
@@ -134,11 +135,12 @@ for arg in "$@"; do
     # only>" rather than /^# ─+$/: awk here is mawk, which counts BYTES, so the
     # + would bind to the last byte of the 3-byte ─ and never match.
     -h|--help)         awk 'NR==1{next} /^#/{ if ($0 ~ /^# [^a-zA-Z0-9]+$/) next; sub(/^# ?/,""); print; next } {exit}' "$0"; exit 0 ;;
-    apt|flatpak|npm|manual) SOURCES+=("$arg") ;;
+    apt|flatpak|npm|custom) SOURCES+=("$arg") ;;
     *) echo "update-all: unknown argument '$arg' (try --help)" >&2; exit 1 ;;
   esac
 done
-(( ${#SOURCES[@]} )) || SOURCES=("${ALL_SOURCES[@]}")
+NAMED_SOURCES=true
+(( ${#SOURCES[@]} )) || { NAMED_SOURCES=false; SOURCES=("${ALL_SOURCES[@]}"); }
 # --notify is the producer of the cache, never a consumer: the timer must look.
 $NOTIFY && USE_CACHE=never
 
@@ -190,8 +192,8 @@ declare -A COUNT=()      # source → number pending
 declare -A PENDING=()    # source → "name  old → new" lines (computed once, reused by apply)
 declare -A HOWTO=()      # source → the command to apply that source by hand
 declare -A ERRORS=()     # source → one line per lookup that failed
-declare -A TITLE=([apt]="APT" [flatpak]="Flatpak" [npm]="npm (global)" [manual]="Installed by hand")
-declare -A LABEL=([apt]="package(s) upgradable" [flatpak]="update(s)" [npm]="global package(s)" [manual]="tool(s)")
+declare -A TITLE=([apt]="APT" [flatpak]="Flatpak" [npm]="npm (global)" [custom]="Custom installs")
+declare -A LABEL=([apt]="package(s) upgradable" [flatpak]="update(s)" [npm]="global package(s)" [custom]="tool(s)")
 TOTAL=0
 FAILED=false
 
@@ -606,11 +608,12 @@ NPM="$(find_npm || true)"
 [[ -n "$NPM" ]] && PATH="$(dirname "$NPM"):$PATH"
 NODE="${NPM%/npm}/node"; [[ -x "$NODE" ]] || NODE="$(command -v node 2>/dev/null)"
 
+# Also finds ~/.local/bin, which a systemd unit's PATH may lack. For custom.sh.
 find_bin() {
   command -v "$1" 2>/dev/null && return 0
   local p
-  for p in "$HOME/.local/bin/$1" "$HOME/.grok/bin/$1"; do [[ -x "$p" ]] && { echo "$p"; return 0; }; done
-  return 1
+  p="$HOME/.local/bin/$1"
+  [[ -x "$p" ]] && echo "$p"
 }
 
 # ── APT ──────────────────────────────────────────────────────────────────────
@@ -875,303 +878,72 @@ apply_npm() {
   $bad && FAILED=true || ok "npm done  (install scripts stayed disabled — global policy)"
 }
 
-# ── Installed by hand: .debs ─────────────────────────────────────────────────
-# Packages installed from a downloaded .deb with no apt repo behind them: dpkg
-# knows the version, apt has no candidate newer than what's installed, so they
-# are invisible to `apt list --upgradable` forever. Each needs its own upstream
-# version oracle. Spot new members of this class with:
-#   comm -23 <(dpkg-query -W -f='${Package}\n' | sort) \
-#            <(apt-cache dumpavail | awk '/^Package: /{print $2}' | sort -u)
-PROTON_FEED="https://proton.me/download/mail/linux/version.json"
-PROTON_CONFIG="$HOME/.config/Proton Mail/config.json"
+# ── Custom installs ──────────────────────────────────────────────────────────
+# Everything no package manager offers lives in the user's custom.sh, never in
+# here: this script only finds the entries, asks each for an update and runs
+# the chosen ones. An entry is a pair of functions, `<name>.check` and
+# `<name>.apply` — the contract is in custom.example.sh.
+#
+# The file is sourced in a subshell for every call, so an `exit` in it, or a
+# function that happens to share a name with one of ours, cannot change what
+# the rest of the run does. Its own output while being sourced is dropped: it
+# would otherwise be read as a check's answer.
+custom_run() (  # custom_run <function>
+  # shellcheck source=/dev/null
+  source "$CUSTOM_FILE" >/dev/null
+  "$1"
+)
 
-find_update_discord() {
-  local c
-  for c in "$SELF_DIR/update-discord" "$HOME/.local/bin/update-discord" "$(command -v update-discord 2>/dev/null)"; do
-    [[ -n "$c" && -x "$c" ]] && { echo "$c"; return 0; }
-  done
-  return 1
-}
+custom_functions() (  # → every <name>.check / <name>.apply the file defines
+  # shellcheck source=/dev/null
+  source "$CUSTOM_FILE" >/dev/null 2>&1
+  declare -F | sed -nE 's/^declare -f[a-z]* (.+\.(check|apply))$/\1/p'
+)
 
-# Which releases THIS install is entitled to, read from the app's own config
-# rather than assumed. The feed carries three interleaved channels and the app
-# picks by `settings.releaseCategory`; a box switched to EarlyAccess is offered
-# builds a Stable-only check can never see, and then nags in-app about an update
-# this script keeps reporting as absent (1.13.4 vs 1.14.0, seen 2026-09-05).
-# Each channel also accepts everything more conservative than itself, the way
-# the app does. Config missing or unreadable → assume Stable, the old behaviour.
-proton_channels() {
-  local cat=Stable
-  [[ -r "$PROTON_CONFIG" ]] && command -v jq >/dev/null 2>&1 \
-    && cat=$(jq -r '.settings.releaseCategory // "Stable"' "$PROTON_CONFIG" 2>/dev/null)
-  case "$cat" in
-    Alpha)       echo 'Stable EarlyAccess Alpha' ;;
-    EarlyAccess) echo 'Stable EarlyAccess' ;;
-    *)           echo 'Stable' ;;
-  esac
-}
-
-# This install's fixed slot in a staged rollout (`appID.distribution`, 0–1). The
-# app offers a release only once its RolloutProportion has reached that slot, so
-# honouring it keeps this report in step with what the app will actually do
-# instead of nagging daily about a build still being staged. Unknown → 0, which
-# gates nothing: better to report early than to hide an update.
-proton_distribution() {
-  local d=''
-  [[ -r "$PROTON_CONFIG" ]] && command -v jq >/dev/null 2>&1 \
-    && d=$(jq -r '.appID.distribution // empty' "$PROTON_CONFIG" 2>/dev/null)
-  [[ "$d" =~ ^(0|1)(\.[0-9]+)?$ ]] || d=0
-  echo "$d"
-}
-
-proton_feed() {  # → version <tab> url <tab> sha512   (newest release this install is offered)
-  command -v jq >/dev/null 2>&1 || return 1
-  local cats dist ver url sha best_v='' best_line=''
-  cats=$(proton_channels); dist=$(proton_distribution)
-  # The feed is not sorted by version, and the channels interleave — so collect
-  # every eligible release and pick the highest with dpkg's own comparison.
-  while IFS=$'\t' read -r ver url sha; do
-    [[ -n "$ver" && -n "$url" ]] || continue
-    if [[ -z "$best_v" ]] || dpkg --compare-versions "$best_v" lt "$ver"; then
-      best_v="$ver"; best_line=$(printf '%s\t%s\t%s' "$ver" "$url" "$sha")
-    fi
-  done < <(timeout "$NET_TIMEOUT" curl -fsSL "$PROTON_FEED" 2>/dev/null \
-    | jq -r --arg cats "$cats" --argjson dist "$dist" '
-        .Releases[]
-        | select(.CategoryName as $c | ($cats | split(" ")) | index($c))
-        | select((.RolloutProportion // 1) >= $dist)
-        | [.Version, (.File[] | select(.Identifier | test("deb")) | .Url, .Sha512CheckSum)]
-        | @tsv' 2>/dev/null)
-  [[ -n "$best_line" ]] && printf '%s\n' "$best_line"
-}
-
-deb_pending() {
-  local have want ud out chan
-  if dpkg-query -W discord >/dev/null 2>&1; then
-    if ud=$(find_update_discord) && out=$(timeout "$NET_TIMEOUT" "$ud" --check --no-notify 2>/dev/null); then
-      sed -nE 's/^Update available: (\S+) -> (\S+)$/discord  \1 → \2/p' <<<"$out"
-    else
-      check_failed "discord: update-discord --check"
-    fi
+custom_pending() {
+  local err fns name out rc
+  [[ -e "$CUSTOM_FILE" ]] || return 0
+  # Sourcing a file with a syntax error defines whatever came before it, so
+  # the entries after it would vanish without a word: parse it first.
+  if ! err=$(bash -n "$CUSTOM_FILE" 2>&1); then
+    check_failed "${err%%$'\n'*}"; return
   fi
-  if have=$(dpkg-query -W -f='${Version}' proton-mail 2>/dev/null); then
-    want=$(proton_feed | cut -f1)
-    chan=$(proton_channels); chan="${chan##* }"   # the widest channel in play
-    if [[ -z "$want" ]]; then
-      check_failed "proton-mail: no release read from the Proton feed"
-    elif dpkg --compare-versions "$have" lt "$want"; then
-      printf 'proton-mail  %s → %s%s\n' "$have" "$want" \
-        "$([[ "$chan" == Stable ]] || echo " ($chan channel)")"
-    fi
-  fi
+  fns=$(custom_functions)
+  [[ -n "$fns" ]] || { check_failed "$CUSTOM_FILE defines no entry"; return; }
+  while IFS= read -r name; do
+    if ! grep -qxF -- "$name.check" <<<"$fns"; then check_failed "$name: no $name.check in $CUSTOM_FILE"; continue; fi
+    if ! grep -qxF -- "$name.apply" <<<"$fns"; then check_failed "$name: no $name.apply in $CUSTOM_FILE"; continue; fi
+    out=$(custom_run "$name.check" </dev/null 2>/dev/null); rc=$?
+    out=$(grep -m1 . <<<"$out")   # one line per entry, whatever it printed
+    if (( rc != 0 )); then check_failed "$name${out:+: $out}"
+    elif [[ -n "$out" ]]; then printf '%s  %s\n' "$name" "$out"; fi
+  done < <(sed -E 's/\.(check|apply)$//' <<<"$fns" | sort -u)
 }
 
-apply_proton_mail() {
-  local url sha tmp rc=0
-  IFS=$'\t' read -r _ url sha < <(proton_feed)
-  [[ -n "$url" ]] || { warn "no download URL in the Proton feed"; return 1; }
-  tmp=$(mktemp -d)
-  if timeout 600 curl -fL# "$url" -o "$tmp/proton-mail.deb"; then
-    # The checksum ships in the same TLS-protected feed as the URL, so this
-    # guards against a truncated/corrupt download, not against a bad feed.
-    if [[ -n "$sha" ]] && ! echo "$sha  $tmp/proton-mail.deb" | sha512sum -c --status; then
-      warn "proton-mail: SHA512 mismatch — refusing to install"; rc=1
-    else
-      sudo dpkg -i "$tmp/proton-mail.deb" || { warn "proton-mail install failed"; rc=1; }
-    fi
-  else
-    warn "proton-mail download failed"; rc=1
-  fi
-  rm -rf "$tmp"
-  return $rc
+check_custom() {
+  local missing=""
+  # Having no file is normal, unless this source was asked for by name.
+  $NAMED_SOURCES && [[ ! -e "$CUSTOM_FILE" ]] && missing="no $CUSTOM_FILE — start from custom.example.sh"
+  HOWTO[custom]='update-all custom'
+  collect custom "$(custom_pending)"
+  report custom "$missing" || return 0
+  [[ -n "$missing" ]] && warn "$missing"
+  return 0
 }
 
-# ── Installed by hand: tools outside every package manager ──────────────────
-# RULE FOR THIS SECTION: ask the oracle the APPLY PATH uses. A check that reads
-# a different registry than the installer will silently disagree with it — see
-# the Proton channel bug (notes/update-all.md §4b) for how that fails: not with
-# an error, but with a confident "up to date" (or a pending item that applying
-# never clears). grok is the model to copy: it answers with its own channel.
-CLAUDE_DIST="https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases"
-CODEX_RELEASES="https://api.github.com/repos/openai/codex/releases/latest"
-
-claude_release() {  # → version on $CLAUDE_CHANNEL, from the manifest `claude update` reads
-  local v
-  v=$(timeout "$NET_TIMEOUT" curl -fsSL "$CLAUDE_DIST/$CLAUDE_CHANNEL" 2>/dev/null | tr -d '[:space:]')
-  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && { printf '%s\n' "$v"; return 0; }
-  # Transport fallback only: npm mirrors the SAME channel names as dist-tags, so
-  # this still answers for $CLAUDE_CHANNEL rather than defaulting to "latest".
-  timeout "$NET_TIMEOUT" "${NPM:-npm}" view @anthropic-ai/claude-code \
-    "dist-tags.$CLAUDE_CHANNEL" 2>/dev/null | tr -d '[:space:]'
-}
-
-codex_release() {  # → version of the GitHub release apply_codex would install
-  # Not npm: the two lead each other and the package carries alpha/beta/native
-  # tags. releases/latest also excludes prereleases by definition.
-  timeout "$NET_TIMEOUT" curl -fsSL "$CODEX_RELEASES" 2>/dev/null \
-    | jq -r '.tag_name // empty' 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+'
-}
-
-standalone_pending() {
-  local bin have want
-  if bin=$(find_bin claude); then
-    have=$("$bin" --version 2>/dev/null | grep -oE '^[0-9.]+')
-    want=$(claude_release)
-    if [[ -z "$have" || -z "$want" ]]; then
-      check_failed "claude: installed or latest version unknown"
-    elif newer "$have" "$want"; then
-      printf 'claude  %s → %s%s\n' "$have" "$want" \
-        "$([[ "$CLAUDE_CHANNEL" == latest ]] || echo " ($CLAUDE_CHANNEL channel)")"
-    fi
-  fi
-  if bin=$(find_bin codex); then
-    have=$("$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
-    want=$(codex_release)
-    if [[ -z "$have" || -z "$want" ]]; then
-      check_failed "codex: installed or latest version unknown"
-    elif newer "$have" "$want"; then
-      printf 'codex  %s → %s\n' "$have" "$want"
-    fi
-    # A lone binary without the code-mode host runs no tools; say so.
-    [[ -x "$(dirname "$(readlink -f "$bin")")/codex-code-mode-host" ]] \
-      || printf 'codex  %s → %s (reinstall as release package: no code-mode host)\n' "${have:-?}" "${want:-?}"
-  fi
-  if bin=$(find_bin grok); then
-    local json rc
-    json=$(timeout "$NET_TIMEOUT" "$bin" update --check --json 2>/dev/null)
-    rc=$?
-    if [[ "$json" == *'"updateAvailable":true'* ]]; then
-      have=$(sed -nE 's/.*"currentVersion":"([^"]+)".*/\1/p' <<<"$json")
-      want=$(sed -nE 's/.*"latestVersion":"([^"]+)".*/\1/p' <<<"$json")
-      printf 'grok  %s → %s\n' "$have" "$want"
-    # grok exits 0 when its lookup fails, and says so only in "error"
-    elif (( rc != 0 )) || [[ "$json" != *'"updateAvailable":false'* || "$json" == *'"error":"'* ]]; then
-      check_failed "grok: update --check"
-    fi
-  fi
-}
-
-# codex is installed as the official release PACKAGE, not the lone binary: the
-# package carries bin/codex-code-mode-host, the second binary codex looks for
-# beside its own resolved path, and without it every tool call fails. Layout
-# (the one the upstream install.sh creates):
-#   $CODEX_ROOT/releases/<version>-<target>/   one directory per release
-#   $CODEX_ROOT/current                        symlink to the active release
-#   ~/.local/bin/codex                         symlink to current/bin/codex
-# A release is extracted whole, verified, and only then is `current` moved, so
-# the previous release stays intact for rollback and a failure changes nothing.
-CODEX_ROOT="${CODEX_ROOT:-$HOME/.codex/packages/standalone}"
-CODEX_TARGET=x86_64-unknown-linux-musl
-
-# Refuse a package whose entries could write outside the extraction directory:
-# absolute names, `..` components, or links pointing absolute/upward.
-codex_archive_safe() {  # <tarball>
-  local line name target
-  while IFS= read -r line; do
-    name=${line#*[0-9]:[0-9][0-9] }
-    target=
-    if [[ "$name" == *' -> '* ]]; then target=${name#* -> }; name=${name%% -> *}; fi
-    if [[ "$name" == /* || "$name" == ../* || "$name" == */../* || "$name" == .. || "$name" == */.. ]]; then
-      warn "codex: unsafe path in package: $name"; return 1
-    fi
-    if [[ -n "$target" && ( "$target" == /* || "$target" == ../* || "$target" == */../* || "$target" == .. ) ]]; then
-      warn "codex: unsafe link in package: $name -> $target"; return 1
-    fi
-    case "$line" in h*) warn "codex: hardlink in package: $name"; return 1 ;; esac
-  done < <(tar -tzvf "$1")
-}
-
-apply_codex() {
-  local rel tag ver url digest sums_url tmp want got dest stage prev old
-  rel=$(timeout "$NET_TIMEOUT" curl -fsSL "$CODEX_RELEASES" 2>/dev/null) || { warn "codex: release lookup failed"; return 1; }
-  tag=$(jq -r '.tag_name // empty' <<<"$rel"); ver=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$tag" | head -n1)
-  url=$(jq -r --arg n "codex-package-$CODEX_TARGET.tar.gz" '.assets[]|select(.name==$n)|.browser_download_url' <<<"$rel")
-  digest=$(jq -r --arg n "codex-package-$CODEX_TARGET.tar.gz" '.assets[]|select(.name==$n)|.digest // empty' <<<"$rel")
-  sums_url=$(jq -r '.assets[]|select(.name=="codex-package_SHA256SUMS")|.browser_download_url' <<<"$rel")
-  [[ -n "$ver" && -n "$url" && "$url" != null ]] || { warn "codex: no $CODEX_TARGET package in the latest release"; return 1; }
-  [[ "$digest" == sha256:* && -n "$sums_url" && "$sums_url" != null ]] || { warn "codex: release lacks a digest or SHA256SUMS — refusing"; return 1; }
-  dest="$CODEX_ROOT/releases/$ver-$CODEX_TARGET"
-  mkdir -p "$CODEX_ROOT/releases" || return 1
-  tmp=$(mktemp -d)
-  timeout 900 curl -fL# "$url" -o "$tmp/pkg.tar.gz" || { warn "codex download failed"; rm -rf "$tmp"; return 1; }
-  timeout "$NET_TIMEOUT" curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS" || { warn "codex: SHA256SUMS download failed"; rm -rf "$tmp"; return 1; }
-  # Two independent sources (API digest, release checksum file) must agree
-  # with the bytes; either alone could be a stale or tampered listing.
-  got=$(sha256sum "$tmp/pkg.tar.gz" | cut -d' ' -f1)
-  want=$(awk -v n="codex-package-$CODEX_TARGET.tar.gz" '$2==n || $2=="*"n {print $1}' "$tmp/SHA256SUMS")
-  if [[ "$got" != "${digest#sha256:}" || "$got" != "$want" ]]; then
-    warn "codex: sha256 mismatch (file $got, API ${digest#sha256:}, SHA256SUMS ${want:-none}) — refusing"; rm -rf "$tmp"; return 1
-  fi
-  codex_archive_safe "$tmp/pkg.tar.gz" || { rm -rf "$tmp"; return 1; }
-  # Stage beside the final location (same filesystem) so the move is atomic.
-  stage=$(mktemp -d "$CODEX_ROOT/releases/.stage.XXXXXX") || { rm -rf "$tmp"; return 1; }
-  tar -xzf "$tmp/pkg.tar.gz" -C "$stage" --no-same-owner --no-same-permissions || { warn "codex: extract failed"; rm -rf "$tmp" "$stage"; return 1; }
-  if [[ ! -x "$stage/bin/codex" || ! -x "$stage/bin/codex-code-mode-host" || ! -f "$stage/codex-package.json" ]] \
-     || [[ "$(jq -r .version "$stage/codex-package.json" 2>/dev/null)" != "$ver" ]]; then
-    warn "codex: package incomplete or version mismatch — keeping the current install"; rm -rf "$tmp" "$stage"; return 1
-  fi
-  # Prove the new binary runs before anything points at it.
-  "$stage/bin/codex" --version >/dev/null 2>&1 || { warn "codex: new binary won't run — keeping the current install"; rm -rf "$tmp" "$stage"; return 1; }
-  rm -rf "$tmp"
-  # An existing dir for this version is reused only if it is complete.
-  if [[ -x "$dest/bin/codex-code-mode-host" ]]; then rm -rf "$stage"; else rm -rf "$dest"; mv -T "$stage" "$dest" || { rm -rf "$stage"; warn "codex: install failed"; return 1; }; fi
-  prev=$(readlink "$CODEX_ROOT/current" 2>/dev/null)
-  [[ "$prev" == "$dest" ]] && prev=
-  ln -sfn "$dest" "$CODEX_ROOT/current.new" && mv -T "$CODEX_ROOT/current.new" "$CODEX_ROOT/current" || { warn "codex: could not move current"; return 1; }
-  # One-time migration from the lone-binary install: a regular file in the way.
-  if [[ -e "$HOME/.local/bin/codex" && ! -L "$HOME/.local/bin/codex" ]]; then
-    mv -f "$HOME/.local/bin/codex" "$HOME/.local/bin/codex.single-binary.bak"
-  fi
-  ln -sfn "$CODEX_ROOT/current/bin/codex" "$HOME/.local/bin/codex"
-  # Keep the active release and the one it replaced; drop older ones.
-  for old in "$CODEX_ROOT"/releases/*/; do
-    old=${old%/}; [[ "$old" == "$dest" || "$old" == "$prev" ]] || rm -rf "$old"
-  done
-  echo "    now $("$HOME/.local/bin/codex" --version 2>/dev/null)${prev:+ · previous release kept; roll back: ln -sfn $prev $CODEX_ROOT/current}"
-}
-
-# ── The `manual` source: both halves above, as one group ────────────────────
-manual_pending() {
-  deb_pending
-  standalone_pending
-}
-
-check_manual() {
-  collect manual "$(manual_pending)"
-  report manual || return 0
-  # One command per tool that has its own; the rest only update-all can install.
-  local hints=() list="${PENDING[manual]}"
-  grep -q '^discord ' <<<"$list" && hints+=("update-discord")
-  grep -q '^claude '  <<<"$list" && hints+=("claude update")
-  grep -q '^grok '    <<<"$list" && hints+=("grok update")
-  grep -qE '^(proton-mail|codex) ' <<<"$list" && hints+=("update-all manual")
-  HOWTO[manual]=$(join_list '  ·  ' "${hints[@]:-}")
-  note "installed outside apt, flatpak and npm — none of them will offer these"
-  grep -q '^codex ' <<<"$list" && \
-    note "codex is the release package — 'codex update' can't self-update it, update-all installs the new release beside the old"
-}
-
-apply_manual() {
-  section "Installed by hand — applying"
-  local line name bin bad=false
+apply_custom() {
+  section "Custom installs — applying"
+  local line name bad=false
   # The list is read on fd 3: the installers run inside this loop, and one that
   # reads stdin (a sudo or apt question) must get the terminal, not eat the
   # remaining entries.
   while IFS= read -r line <&3; do
     [[ -z "$line" ]] && continue
-    name=${line%% *}
+    name=${line%%  *}
     echo "  → $name"
-    case "$name" in
-      discord)     "$(find_update_discord)" || { warn "discord failed"; bad=true; } ;;
-      proton-mail) apply_proton_mail || bad=true ;;
-      codex)       apply_codex || bad=true ;;
-      *)
-        bin=$(find_bin "$name") || continue
-        "$bin" update || { warn "$name update failed"; bad=true; }
-        ;;
-    esac
-  done 3<<<"${PENDING[manual]}"
-  $bad && FAILED=true || ok "manual done"
+    custom_run "$name.apply" 3<&- || { warn "$name failed"; bad=true; }
+  done 3<<<"${PENDING[custom]}"
+  $bad && FAILED=true || ok "custom done"
 }
 
 # ── run ──────────────────────────────────────────────────────────────────────
