@@ -3,6 +3,17 @@ set -euo pipefail
 
 URL_ARGS=("$@")
 
+# --- stale activation token ------------------------------------------------------
+# A link opened from a terminal session reaches this script with an
+# XDG_ACTIVATION_TOKEN (and sometimes a DESKTOP_STARTUP_ID) that was minted when the
+# terminal tab or the agent that opened the link was started, not for this click, and
+# nothing renews it. A browser handed that spent token presents it to the compositor
+# when it raises a window, and on COSMIC the window then stays behind; with no token
+# the browser asks with its own focus and the window comes forward (checked on COSMIC
+# with Brave: stale token, behind, three clicks of three; none, in front). Nothing of
+# this script's callers can supply a better token, so drop both.
+unset XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID
+
 # --- single-click de-duplication (added 2026-08-19) --------------------------
 # One click can reach this script TWICE: cosmic-term opens the link itself and
 # a TUI app with mouse reporting (e.g. Claude Code) also opens it, ~0.6s apart.
