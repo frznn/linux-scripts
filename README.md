@@ -29,7 +29,7 @@ A lookup that gets no answer (network down, a tool erroring) is listed as `check
 source and is never counted as up to date.
 
 Exit codes: `0` nothing pending (even if a check failed) or applied · `10` pending, not applied ·
-`1` an apply failed.
+`1` an apply failed — the closing lines name each one with its error.
 
 ### Pending reboot
 

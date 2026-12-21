@@ -50,7 +50,7 @@
 # EXIT CODES
 #   0  nothing pending (even if a check failed), or everything applied
 #   10 updates are available and were not applied
-#   1  an apply failed
+#   1  an apply failed — the closing lines name each failure and its error
 #
 # NOTES
 #   * APT reads the package lists as-is; `apt-daily.timer` refreshes them ~daily.
@@ -195,7 +195,7 @@ declare -A ERRORS=()     # source → one line per lookup that failed
 declare -A TITLE=([apt]="APT" [flatpak]="Flatpak" [npm]="npm (global)" [custom]="Custom installs")
 declare -A LABEL=([apt]="package(s) upgradable" [flatpak]="update(s)" [npm]="global package(s)" [custom]="tool(s)")
 TOTAL=0
-FAILED=false
+FAILURES=()              # one "source<TAB>what: why" per failed apply — fail()
 
 truncate_list() {
   local n=0 line extra=0
@@ -221,6 +221,25 @@ show_failed() {  # show_failed <source>
   while IFS= read -r line; do
     [[ -n "$line" ]] && warn "check failed: $line"
   done <<<"${ERRORS[$1]:-}"
+}
+
+# A failed apply is recorded here as well as warned about where it happens:
+# the run's closing lines list every failure with its error, so the operator
+# need not scroll back through a long apt or flatpak log to find which one.
+fail() {  # fail <source> <what failed: why>
+  FAILURES+=("$1"$'\t'"$2")
+}
+
+# The line of a tool's output (on stdin) that says why it failed: the first
+# line matching <match> and not <skip> (both EREs), else the last non-blank
+# line. Progress output redraws with \r, so each redraw counts as a line.
+error_line() {  # error_line <match> [<skip>] < output
+  local text line
+  text=$(tr '\r' '\n')
+  line=$(grep -E -- "$1" <<<"$text" | { if [[ -n "${2:-}" ]]; then grep -vE -- "$2"; else cat; fi; } | head -n1)
+  [[ -n "$line" ]] || line=$(grep -v '^[[:space:]]*$' <<<"$text" | tail -n1)
+  line="${line#"${line%%[![:space:]]*}"}"
+  printf '%s' "${line:0:200}"
 }
 
 # Open a source's group and print what it has: failed checks and the pending
@@ -666,17 +685,20 @@ apply_apt() {
   # upgrade behind.
   sudo apt-get update -q 2>&1 | tee -a "$log"
   if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
-    warn "apt update failed"; apt_explain "$log"; FAILED=true; return
+    warn "apt update failed"; apt_explain "$log"
+    fail apt "apt-get update: $(error_line '^E:' <"$log")"; return
   fi
   if ! sudo apt-get -s full-upgrade >>"$log" 2>&1; then
-    warn "apt cannot upgrade — nothing was installed"; apt_explain "$log"; FAILED=true; return
+    warn "apt cannot upgrade — nothing was installed"; apt_explain "$log"
+    fail apt "upgrade refused, nothing installed: $(error_line '^E:' <"$log")"; return
   fi
   sudo apt-get full-upgrade -y 2>&1 | tee -a "$log"
   if [[ ${PIPESTATUS[0]} -eq 0 ]]; then
     ok "apt done"
     note "run 'sudo apt autoremove' separately if you want orphans purged"
   else
-    warn "apt failed"; apt_explain "$log"; FAILED=true
+    warn "apt failed"; apt_explain "$log"
+    fail apt "apt-get full-upgrade: $(error_line '^E:' <"$log")"
   fi
 }
 
@@ -718,14 +740,16 @@ check_flatpak() {
 
 apply_flatpak() {
   section "Flatpak — applying"
-  local bad=false scope log
+  local bad=false scope log start
   mkdir -p "$CACHE_DIR" || true
   log="$CACHE_DIR/flatpak-last.log"
   : > "$log"
   for scope in user system; do
+    start=$(wc -l <"$log")   # where this scope's output starts in the shared log
     flatpak update -y --"$scope" 2>&1 | tee -a "$log"
     if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
       warn "flatpak --$scope failed$([[ $scope == system ]] && printf ' (polkit auth?)')"; bad=true
+      fail flatpak "--$scope: $(tail -n +"$(( start + 1 ))" "$log" | error_line '^error:')"
     fi
   done
   # An unreachable remote is not an error to flatpak: it warns "Treating remote
@@ -734,8 +758,9 @@ apply_flatpak() {
   # installed nothing, because it never saw the remote, as a success.
   if grep -q 'Treating remote fetch error as non-fatal' "$log"; then
     warn "flatpak could not reach its remote — nothing was updated; re-run when online"; bad=true
+    fail flatpak "remote unreachable — nothing was updated"
   fi
-  $bad && FAILED=true || ok "flatpak done"
+  $bad || ok "flatpak done"
   note "unused runtimes can be reclaimed with: flatpak uninstall --unused"
 }
 
@@ -868,14 +893,25 @@ check_npm() {
 apply_npm() {
   section "npm (global) — applying"
   [[ -n "$NPM" ]] || { warn "npm not found"; return 0; }
-  local line pkg ver bad=false
+  local line pkg ver bad=false errf
+  errf=$(mktemp)
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     pkg=$(awk '{print $1}' <<<"$line"); ver=$(awk '{print $4}' <<<"$line")
     echo "  → $pkg@$ver"
-    "$NPM" install -g "$pkg@$ver" >/dev/null || { warn "$pkg failed"; bad=true; }
+    # stderr is kept to name the error; it is shown either way, as before.
+    if "$NPM" install -g "$pkg@$ver" >/dev/null 2>"$errf"; then
+      cat "$errf" >&2
+    else
+      sed 's/^/    /' "$errf" >&2
+      warn "$pkg failed"; bad=true
+      # npm opens with "error code E…" and closes with where its log is; the
+      # lines between say what went wrong.
+      fail npm "$pkg@$ver: $(error_line '^npm (ERR!|error) ' '^npm (ERR!|error) (code |A complete log|[[:space:]]*$)' <"$errf")"
+    fi
   done <<<"${PENDING[npm]}"
-  $bad && FAILED=true || ok "npm done  (install scripts stayed disabled — global policy)"
+  rm -f "$errf"
+  $bad || ok "npm done  (install scripts stayed disabled — global policy)"
 }
 
 # ── Custom installs ──────────────────────────────────────────────────────────
@@ -933,7 +969,8 @@ check_custom() {
 
 apply_custom() {
   section "Custom installs — applying"
-  local line name bad=false
+  local line name bad=false errf rc msg
+  errf=$(mktemp)
   # The list is read on fd 3: the installers run inside this loop, and one that
   # reads stdin (a sudo or apt question) must get the terminal, not eat the
   # remaining entries.
@@ -941,9 +978,17 @@ apply_custom() {
     [[ -z "$line" ]] && continue
     name=${line%%  *}
     echo "  → $name"
-    custom_run "$name.apply" 3<&- || { warn "$name failed"; bad=true; }
+    # stderr goes through tee, so it still shows as it comes and is kept to
+    # name the error; stdout bypasses the pipe on fd 4, stdin stays the terminal.
+    { custom_run "$name.apply" 2>&1 1>&4 4>&- | tee "$errf" >&2; rc=${PIPESTATUS[0]}; } 3<&- 4>&1
+    if (( rc != 0 )); then
+      warn "$name failed"; bad=true
+      msg=$(error_line '[Ee]rror|[Ff]ail' <"$errf")
+      fail custom "$name: ${msg:-exit $rc}"
+    fi
   done 3<<<"${PENDING[custom]}"
-  $bad && FAILED=true || ok "custom done"
+  rm -f "$errf"
+  $bad || ok "custom done"
 }
 
 # ── run ──────────────────────────────────────────────────────────────────────
@@ -1093,7 +1138,11 @@ done
 rm -f "$CACHE_FILE"
 
 echo
-$FAILED && { printf "\033[1;31mSome updates failed — see above.\033[0m\n"; exit 1; }
+if (( ${#FAILURES[@]} )); then
+  printf "\033[1;31mSome updates failed:\033[0m\n"
+  for f in "${FAILURES[@]}"; do printf '  %-8s %s\n' "${f%%$'\t'*}" "${f#*$'\t'}"; done
+  exit 1
+fi
 printf "\033[1;32mApplied: %s\033[0m\n" "$(join_list ', ' "${CHOSEN[@]}")"
 # re-read: the apply may just have created the file
 report_reboot
