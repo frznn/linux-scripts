@@ -5,6 +5,8 @@ set -euo pipefail
 #
 # Shows each process's recent CPU usage (%), aggregated by process name.
 # On multi-core systems values can exceed 100% (each core adds up to 100%).
+# Below the table, the busiest single processes are listed with their full
+# command, since a name such as "python3" does not say what is running.
 #
 # INSTALL AS A COMMAND
 # --------------------
@@ -20,6 +22,7 @@ set -euo pipefail
 # Values are stored as scaled integers (cpu * 10) for bash integer arithmetic.
 declare -A CPU_SUM_X10
 declare -A PATH_BY_NAME
+declare -A CPU_X10_BY_PID
 
 while read -r pid cpu; do
     [[ "$pid" =~ ^[0-9]+$ && "$cpu" =~ ^([0-9]+)(\.([0-9]))?$ ]] || continue
@@ -46,6 +49,7 @@ while read -r pid cpu; do
     fi
     [[ -n "$path" ]] || path="$name"
 
+    CPU_X10_BY_PID["$pid"]=$cpu_int
     CPU_SUM_X10["$name"]=$(( ${CPU_SUM_X10["$name"]:-0} + cpu_int ))
 
     current_path="${PATH_BY_NAME["$name"]:-}"
@@ -81,6 +85,33 @@ BEGIN {
 END {
     print sep
 }'
+
+# Print the busiest processes one by one, with their full command
+BUSIEST_COUNT=5
+# Cut each line to the terminal's width; no limit when output is piped.
+cols=0
+if [[ -t 1 ]]; then
+    read -r _ cols < <(stty size 2>/dev/null </dev/tty) || cols=0
+fi
+
+printf "\nBusiest processes\n%7s  %8s   %s\n" "CORE%" "PID" "Command"
+while read -r cpu_x10 pid; do
+    # The process may have ended since it was listed. Arguments are set by the
+    # program, so control characters are replaced before they reach the terminal.
+    cmd="$( { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || true)"
+    cmd="${cmd//[[:cntrl:]]/ }"
+    if [[ -z "$cmd" ]]; then
+        { read -r cmd < "/proc/$pid/comm"; } 2>/dev/null || continue
+        cmd="[$cmd]"  # kernel threads have no command line
+    fi
+    printf -v line "%5d.%d%%  %8d   %s" $(( cpu_x10 / 10 )) $(( cpu_x10 % 10 )) "$pid" "$cmd"
+    (( cols > 0 )) && line="${line:0:cols}"
+    printf "%s\n" "$line"
+done < <(
+    for pid in "${!CPU_X10_BY_PID[@]}"; do
+        printf "%d %d\n" "${CPU_X10_BY_PID[$pid]}" "$pid"
+    done | LC_ALL=C sort -k1,1nr | awk -v n="$BUSIEST_COUNT" 'NR <= n'
+)
 
 # Print load average as a utilization % of total CPU capacity
 read -r avg1 _ < /proc/loadavg
