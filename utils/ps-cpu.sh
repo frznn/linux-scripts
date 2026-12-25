@@ -15,15 +15,17 @@ set -euo pipefail
 # Then run with: ps-cpu
 
 # Parse process CPU%, aggregate by process name, then print sorted output.
-# ps reports pcpu with exactly one decimal (e.g. "1.5"); strip the decimal
-# point to store as a scaled integer (cpu * 10) for bash integer arithmetic.
+# ps reports pcpu with one decimal below 100 ("1.5") and as a whole number from
+# 100 up ("520"). Both must be accepted, or the busiest processes go missing.
+# Values are stored as scaled integers (cpu * 10) for bash integer arithmetic.
 declare -A CPU_SUM_X10
 declare -A PATH_BY_NAME
 
 while read -r pid cpu; do
-    [[ "$pid" =~ ^[0-9]+$ && "$cpu" =~ ^[0-9]+\.[0-9]$ ]] || continue
+    [[ "$pid" =~ ^[0-9]+$ && "$cpu" =~ ^([0-9]+)(\.([0-9]))?$ ]] || continue
 
-    cpu_int=$(( 10#${cpu/./} ))  # "1.5" → 15 (= cpu * 10); 10# forces base-10 to avoid octal errors on "0.8" → "08"
+    # "1.5" → 15, "520" → 5200; 10# forces base-10 so a leading 0 is not octal
+    cpu_int=$(( 10#${BASH_REMATCH[1]} * 10 + ${BASH_REMATCH[3]:-0} ))
     (( cpu_int > 0 )) || continue
 
     comm_file="/proc/$pid/comm"
