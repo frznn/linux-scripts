@@ -181,5 +181,11 @@ no_controls() {
 check "control characters do not reach the terminal" no_controls
 stop_load
 
+start_load 'exec perl -e '\''$0 = "arg-x\e[31m"; my $end = time + 20; 1 while time < $end'\'
+sleep 1
+measure
+check "nor do those in a process's own name" no_controls
+stop_load
+
 (( failed == 0 && skipped == 1 )) && exit 77
 exit "$failed"

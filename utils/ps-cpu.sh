@@ -362,6 +362,8 @@ while read -r pid cpu; do
         path="${path%% *}"
     fi
     [[ -n "$path" ]] || path="$name"
+    strip_controls name
+    strip_controls path
 
     CPU_X10_BY_PID["$pid"]=$cpu_int
     CPU_SUM_X10["$name"]=$(( ${CPU_SUM_X10["$name"]:-0} + cpu_int ))
