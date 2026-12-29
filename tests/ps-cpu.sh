@@ -96,6 +96,16 @@ sleep 1
 measure
 check "a burst of short-lived processes: their parent shows $shown%, really $real%" about_right
 check "the parent's working directory is shown" grep -qF "in $work_dir" <<< "$output"
+# Another program's view of the same load: four fields, and nothing else printed.
+# $output stays the full report, which too_busy reads.
+listed=$("$ps_cpu" --culprits) || listed="failed"
+culprit_listed() {
+    awk -F'\t' -v pid="$load_pid" -v dir="$work_dir" '
+        NF != 4 || $1 !~ /^[0-9]+\.[0-9]$/ { bad = 1 }
+        $2 == pid && $3 == dir && $4 ~ /ps-cpu-test-load/ { found = 1 }
+        END { exit !(found && !bad) }' <<< "$listed"
+}
+check "--culprits lists it in four fields, with its directory and command" culprit_listed
 stop_load
 
 start_load 'while (( SECONDS < 30 )); do bash -c "/bin/true; (/bin/true); /bin/true"; done'

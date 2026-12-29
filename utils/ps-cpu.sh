@@ -17,6 +17,9 @@ set -euo pipefail
 # With --average it answers at once instead, from each process's average since
 # it started, and prints the last two only.
 #
+# With --culprits it prints only who is behind the load, for another program to
+# read. Its fields are an interface: programs outside this repository parse them.
+#
 # LIMITS
 # ------
 # The work of a process that detached from its parent cannot be traced back to
@@ -35,23 +38,32 @@ SAMPLE_SECONDS=3
 
 usage() {
     cat <<EOF
-Usage: ps-cpu [--average]
+Usage: ps-cpu [--average | --culprits]
 
 Show what is loading the CPU now, measured over $SAMPLE_SECONDS seconds.
 
   --average    show each process's average since it started, without measuring
+  --culprits   print only who is behind the load, for programs: a line each, the
+               largest first, with the load in % of one core, the PID, the
+               directory (empty if unknown) and the command, separated by tabs
   -h, --help   show this help
 EOF
 }
 
 average=false
+culprits=false
 for arg in "$@"; do
     case "$arg" in
         --average) average=true ;;
+        --culprits) culprits=true ;;
         -h|--help) usage; exit 0 ;;
         *) printf "ps-cpu: unknown option: %s\n" "$arg" >&2; usage >&2; exit 2 ;;
     esac
 done
+if $average && $culprits; then
+    printf "ps-cpu: --average and --culprits cannot be combined\n" >&2
+    exit 2
+fi
 
 nproc_count=$(nproc)
 # Cut long lines to the terminal's width; no limit when output is piped.
@@ -281,6 +293,19 @@ if ! $average; then
     throttled_after=$(throttle_count)
     temperature=$(cpu_temperature)
     loads=$(printf "%s\n%s\n" "$sample_a" "$sample_b" | analyse_samples)
+
+    # Tabs in a command or directory are control characters, so they are already
+    # replaced and cannot be taken for a separator.
+    if $culprits; then
+        while read -r _ pid load; do
+            [[ -n "$pid" ]] || continue
+            read_command "$pid" || continue  # it may have ended since
+            dir="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+            strip_controls dir
+            printf "%s\t%s\t%s\t%s\n" "$load" "$pid" "$dir" "$cmd"
+        done < <(awk '$1 == "who"' <<< "$loads" | LC_ALL=C sort -k3,3nr)
+        exit 0
+    fi
 
     total_load=0 new_processes=0 rest_load=0
     while read -r kind first second; do
