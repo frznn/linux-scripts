@@ -6,10 +6,11 @@ set -euo pipefail
 # Measures the CPU for a few seconds, then prints:
 #   - the CPU's temperature, whether it is throttling, and how many processes
 #     are being started, as far as the machine reports them;
-#   - who is behind the load: the lowest process in each tree that accounts for
-#     a real share of it, counting the work of its short-lived children, which
-#     end before any list can show them;
-#   - the usage of each running process, aggregated by process name;
+#   - the CPU time by process subtree: the lowest process in each tree that
+#     accounts for a real share of the load, counting the work of its short-lived
+#     children, which end before any list can show them;
+#   - the usage of each running process, aggregated by process name, and what no
+#     running process accounts for;
 #   - the busiest single processes with their full command, since a name such as
 #     "python3" does not say what is running.
 # On multi-core systems values can exceed 100% (each core adds up to 100%).
@@ -24,7 +25,7 @@ set -euo pipefail
 # ------
 # The work of a process that detached from its parent cannot be traced back to
 # that parent, and the kernel drops the times of children whose parent ignores
-# their exit (SIGCHLD). Both end up under "everything else".
+# their exit (SIGCHLD). Both appear only under "everything else".
 #
 # INSTALL AS A COMMAND
 # --------------------
@@ -179,7 +180,6 @@ take_sample() {
 #   total <load> <processes started per second>
 #   own <pid> <load>    the process's own work
 #   who <pid> <load>    a process that explains part of the load
-#   rest <load>         what no process in "who" explains
 #
 # When a child is reaped, its time moves into its parent's "reaped children"
 # counter. Summed over a process and all its descendants, the time is therefore
@@ -203,12 +203,10 @@ analyse_samples() {
         if (reaper[p]) {
             if (own[p] < threshold) return sum
             printf "who %d %.1f\n", p, own[p] * scale
-            named += own[p]
             return sum - own[p]
         }
         if (sum < threshold) return sum
         printf "who %d %.1f\n", p, sum * scale
-        named += sum
         return 0
     }
     $2 == "cpu" { up[$1] = $3; ticks[$1] = $4; forks[$1] = $5; next }
@@ -250,7 +248,6 @@ analyse_samples() {
         }
         unexplained(0)
         printf "total %.1f %.0f\n", busy * scale, (forks["b"] - forks["a"]) / seconds
-        printf "rest %.1f\n", (busy > named ? busy - named : 0) * scale
     }'
 }
 
@@ -307,11 +304,10 @@ if ! $average; then
         exit 0
     fi
 
-    total_load=0 new_processes=0 rest_load=0
+    total_load=0 new_processes=0
     while read -r kind first second; do
         case "$kind" in
             total) total_load="$first"; new_processes="$second" ;;
-            rest)  rest_load="$first" ;;
         esac
     done <<< "$loads"
 
@@ -328,7 +324,7 @@ if ! $average; then
     # The kernel counts new threads in the same figure
     printf "%s%s new processes and threads/s\n" "$heat" "$new_processes"
 
-    printf "\nWho is behind it (last %d seconds, short-lived children included)\n" "$SAMPLE_SECONDS"
+    printf "\nCPU time by process subtree (last %d seconds, reaped children included)\n" "$SAMPLE_SECONDS"
     printf "%7s  %8s   %s\n" "CORE%" "PID" "Command and directory"
     while read -r _ pid load; do
         [[ -n "$pid" ]] || continue
@@ -341,7 +337,7 @@ if ! $average; then
         printf -v line "%20s%s" "" "in ${dir:--}"
         print_cut "$line"
     done < <(awk '$1 == "who"' <<< "$loads" | LC_ALL=C sort -k3,3nr)
-    printf "%6s%%  %8s   %s\n\n" "$rest_load" "-" "everything else: small loads, and work no process accounts for"
+    printf "\n"
 fi
 
 # Print "<pid> <CPU%>" for each process, by the chosen way of measuring
@@ -406,7 +402,7 @@ done < <(process_loads)
             "$name" \
             "${PATH_BY_NAME[$name]:-$name}"
     done
-} | LC_ALL=C sort -t$'\034' -k1,1nr | awk -F'\034' -v nproc="$nproc_count" '
+} | LC_ALL=C sort -t$'\034' -k1,1nr | LC_ALL=C awk -F'\034' -v nproc="$nproc_count" -v total="${total_load:-}" '
 BEGIN {
     sep = "────────────────────────────────────────────────────────────────────────"
     printf "%7s  %5s   %-22s   %s\n", "CORE%", "SYS%", "Process", "Path"
@@ -418,10 +414,17 @@ BEGIN {
     path     = $3
     core_pct = cpu_x10 / 10          # % of one core (can exceed 100% for multi-threaded)
     sys_pct  = core_pct / nproc      # % of total CPU capacity across all cores
+    listed  += core_pct
 
     printf "%6.1f%%  %4.1f%%  %-22.22s   %s\n", core_pct, sys_pct, name, path
 }
 END {
+    # The load that was measured but belongs to no process listed. Averages have
+    # no measured total to compare with.
+    if (total != "") {
+        rest = (total > listed) ? total - listed : 0
+        printf "%6.1f%%  %4.1f%%  %-22s   %s\n", rest, rest / nproc, "everything else", "ended processes, and work no process accounts for"
+    }
     print sep
 }'
 

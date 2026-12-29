@@ -68,8 +68,8 @@ measure() {
     output=$("$ps_cpu")
     after=$(charged)
     read -r shown named < <(LC_ALL=C awk -v pid="$load_pid" '
-        /^Who is behind it/ { first = 1 }
-        /everything else/   { first = 0 }
+        /^CPU time by process subtree/ { first = 1 }
+        /SYS%/                         { first = 0 }
         $1 ~ /%$/ && $2 == pid { if ($1 + 0 > max) max = $1 + 0; if (first) named = $1 + 0 }
         END { print max + 0, named + 0 }' <<< "$output")
     read -r real real_own < <(LC_ALL=C awk -v hz="$hz" '{ t[NR] = $1; all[NR] = $2; own[NR] = $3 }
@@ -96,6 +96,17 @@ sleep 1
 measure
 check "a burst of short-lived processes: their parent shows $shown%, really $real%" about_right
 check "the parent's working directory is shown" grep -qF "in $work_dir" <<< "$output"
+# The by-name table ends with what its rows leave out: here the burst, whose
+# processes are never listed, less what the parent does itself.
+rest_closes_table() {
+    LC_ALL=C awk -v real="$real" -v own="$real_own" '
+        /SYS%/ { table = 1; next }
+        /^─/   { if (table && ++rules == 2) table = 0; last = previous }
+        table  { previous = $0 }
+        END { split(last, f, " "); lost = real - own
+              exit !(last ~ /everything else/ && f[1] + 0 > lost * 0.7) }' <<< "$output"
+}
+check "the by-name table ends with the work of ended processes" rest_closes_table
 # Another program's view of the same load: four fields, and nothing else printed.
 # $output stays the full report, which too_busy reads.
 listed=$("$ps_cpu" --culprits) || listed="failed"
