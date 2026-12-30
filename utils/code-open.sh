@@ -7,8 +7,10 @@
 #                       the enclosing git repository, else the file's own directory.
 #                       A directory opens as a window of its own folder
 #   code-open --url URL open a vscode://file/<path>[:line[:col]] link the same way
-#                       (what a chat link click runs); any other vscode:// URL is
-#                       passed to VSCode's own handler
+#                       (what a chat link click runs), or show just the item at the
+#                       line, where the item viewer (`ai-gui item`) is installed and
+#                       takes the file. Any other vscode:// URL is passed to VSCode's
+#                       own handler
 #   code-open --sync    make VSCode the default app for the extensions listed in
 #                       ~/.config/code-open/extensions (one per line, no dot,
 #                       `#` comments); writes the config with defaults if absent
@@ -124,6 +126,19 @@ open_files() {
   done
 }
 
+# show_item PATH [:LINE[:COL]] — show a Markdown file in the item viewer, until its
+# window is closed; false where the editor is to open the file instead. The viewer
+# says `shown` once it has drawn the text, and `edit` after it for its button that
+# asks for the editor. So `shown` alone is the one answer that leaves the editor shut:
+# a file it does not take, a crash and an older viewer all say something else.
+show_item() {
+  local viewer line=${2#:}
+  [[ ${1,,} == *.md && -f $1 ]] || return 1
+  viewer=$(command -v ai-gui) || viewer=$HOME/.local/bin/ai-gui     # a desktop's PATH may lack it
+  [[ -x $viewer ]] || return 1
+  [[ $("$viewer" item --tell "$1${line:+:${line%%:*}}" 2>/dev/null) == shown ]]
+}
+
 # open_url URL — vscode://file/<path>[:line[:col]] opens like open_files with the
 # position kept; every other vscode:// URL (auth callbacks, extension installs)
 # goes to the stock handler untouched.
@@ -136,12 +151,14 @@ open_url() {
   rest=${url#vscode://file}
   rest=${rest%%[?#]*}
   rest=$(printf '%b' "${rest//%/\\x}")        # URL-decode
-  if [[ $rest =~ ^(.*[^/]):([0-9]+(:[0-9]+)?)$ ]]; then
+  # the longer form first: the path's `.*` would take the line of it
+  if [[ $rest =~ ^(.*[^/]):([0-9]+:[0-9]+)$ || $rest =~ ^(.*[^/]):([0-9]+)$ ]]; then
     path=${BASH_REMATCH[1]} pos=:${BASH_REMATCH[2]}
   else
     path=$rest
   fi
   path=$(realpath -s -- "$path") || exit 1
+  ! show_item "$path" "$pos" || return 0
   find_code
   refuse_stale_instance
   open_target "$path" "$pos"
@@ -190,6 +207,7 @@ Exec=$HOME/.local/bin/code-open --url %u
 Icon=vscode
 Type=Application
 Terminal=false
+StartupNotify=true
 Categories=Utility;TextEditor;Development;
 MimeType=x-scheme-handler/vscode;
 NoDisplay=true
