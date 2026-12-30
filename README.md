@@ -230,7 +230,9 @@ ln -s ~/dev/frznn/linux-scripts/utils/code-open.sh ~/.local/bin/code-open
 code-open --sync
 ```
 
-The first sync writes `~/.config/code-open/extensions` (one extension per line, no dot, `#` comments) with common code and Markdown extensions, then generates `~/.local/share/applications/vscode-scope.desktop` and sets the defaults. Edit the list and run `code-open --sync` again to apply it; an extension removed from the list is released.
+The first sync writes `~/.config/code-open/extensions` (one extension per line, no dot, `#` comments) with common code and Markdown extensions, then generates `~/.local/share/applications/vscode-scope.desktop` and sets the defaults. Edit the list and run `code-open --sync` again to apply it; an extension removed from the list is released. A list with none left claims the `vscode://` links alone.
+
+VSCode is the distribution package or, where that is missing, the snap.
 
 Associations are per MIME type, so an extension is resolved through the system MIME database. One that resolves to `text/plain` or to a video, audio or image type is skipped with a warning, since claiming it would capture every plain-text file or a media class.
 

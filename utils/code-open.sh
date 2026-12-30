@@ -17,6 +17,8 @@
 # system MIME database; an extension that would capture a whole media class or
 # every plain-text file is skipped with a warning.
 #
+# VSCode is the distribution package or, where that is missing, the snap.
+#
 # Opening refuses, with a notification, while the running VSCode is a build a
 # package upgrade has replaced: such an instance answers with an empty window.
 
@@ -25,9 +27,27 @@ APPS=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 ENTRY=vscode-scope.desktop
 URL_ENTRY=vscode-url.desktop
 MIMEAPPS=${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list
-CODE_BIN=/usr/share/code/code   # the Electron binary every VSCode process runs
-CODE_PKG=/usr/share/code/resources/app/package.json   # holds the installed version
+ROOT=${CODE_OPEN_ROOT:-}        # a stand-in for / where VSCode is looked for, for the tests
+CODE_BIN=$ROOT/usr/share/code/code   # the package's Electron binary, which every VSCode process runs
+CODE_PKG=$ROOT/usr/share/code/resources/app/package.json   # holds the installed version
 DEFAULT_EXTS='md markdown sh bash zsh py js mjs ts tsx jsx json yaml yml toml rs go c h cpp hpp java rb php lua sql css scss'
+
+# find_code — set CODE, the command that opens files and folders, and CODE_URL, the
+# one a vscode:// link is handed to: each as the install's own desktop entries run
+# it. The snap's differ from the package's: one command, with --force-user-env.
+find_code() {
+  local msg
+  if [[ -x $ROOT/usr/bin/code ]]; then
+    CODE=("$ROOT/usr/bin/code") CODE_URL=("$CODE_BIN" --open-url)
+  elif [[ -x $ROOT/snap/bin/code ]]; then
+    CODE=("$ROOT/snap/bin/code" --force-user-env) CODE_URL=("$ROOT/snap/bin/code" --force-user-env --open-url)
+  else
+    msg="VSCode is not installed: neither /usr/bin/code nor /snap/bin/code is there"
+    echo "code-open: $msg" >&2
+    command -v notify-send >/dev/null && notify-send 'code-open' "$msg"
+    exit 1
+  fi
+}
 
 scope_of() {
   local dir=$1
@@ -87,14 +107,15 @@ refuse_stale_instance() {
 # closed. A position means nothing for a directory and is dropped.
 open_target() {
   if [[ -d $1 ]]; then
-    /usr/bin/code "$1"
+    "${CODE[@]}" "$1"
   else
-    /usr/bin/code "$(scope_of "$(dirname -- "$1")")" -g "$1${2:-}"
+    "${CODE[@]}" "$(scope_of "$(dirname -- "$1")")" -g "$1${2:-}"
   fi
 }
 
 open_files() {
   local f
+  find_code
   refuse_stale_instance
   for f in "$@"; do
     # -s: keep symlinks unresolved, since a scope's `.ai` is itself a link into the state
@@ -109,7 +130,8 @@ open_files() {
 open_url() {
   local url=$1 rest path pos=
   if [[ $url != vscode://file/* ]]; then
-    exec /usr/share/code/code --open-url "$url"
+    find_code
+    exec "${CODE_URL[@]}" "$url"
   fi
   rest=${url#vscode://file}
   rest=${rest%%[?#]*}
@@ -120,6 +142,7 @@ open_url() {
     path=$rest
   fi
   path=$(realpath -s -- "$path") || exit 1
+  find_code
   refuse_stale_instance
   open_target "$path" "$pos"
 }
