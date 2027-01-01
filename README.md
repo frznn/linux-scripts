@@ -132,19 +132,79 @@ Keeps Discord current: it is installed from a downloaded `.deb` with no apt repo
 will ever offer an update. `--check` reports without installing; `--no-notify` additionally
 suppresses the desktop notification, for callers that report for themselves (`update-all`).
 
-## clean
+## clean-linux
 
-Frees disk space on an Ubuntu-family desktop: `cleanup/clean.sh`, run as your own user (it asks for the sudo password itself). The commands' output is hidden; a summary at the end names what each step removed, the space it freed and any step that failed. `--verbose` shows the output as it runs.
+Frees disk space on an Ubuntu-family desktop: old kernels, orphaned packages, logs, trash, and the caches of the system, the desktop apps and the development tools. It hides the commands' output and ends with a summary of what each step removed and the space it freed.
 
-**It asks for no confirmation.** What it removes:
+```bash
+clean-linux --dry-run   # show what would go and how big it is; delete nothing
+clean-linux             # clean
+clean-linux --deep      # also remove what has to be downloaded again when needed
+clean-linux --verbose   # show the commands' output as they run
+```
 
-- every kernel but the running one, the newest installed of each flavour and any held one, with its headers and modules
-- orphaned libraries (`deborphan`), purged
-- the APT cache, rotated logs in `/var/log`, and journal entries older than 7 days
-- every user's trash, root's included, and everything in your `~/.cache`
-- the npm cache, old snap revisions, the Spotify snap's cache and Rust nightly toolchains
+**It asks for no confirmation**, so start with `--dry-run`. Run it as your own user: it asks for the sudo password itself. Close your browsers and apps first, since the caches of a running program are left alone.
 
-A step whose tool is not installed is skipped. A purge that would make APT touch any other package is refused. The space freed is the change in free disk space, so a program writing meanwhile shows in it. Exit codes: `0` done · `1` a step failed, or no sudo · `2` wrong usage.
+```
+Old kernels       412 MB  removed 5.15.0-71
+Orphan packages           nothing to remove
+User cache        1.2 GB  cleared; in use: google-chrome
+App caches        2.5 GB  cleared 11 apps; in use: google-chrome
+Snap revisions            skipped: snap not installed
+npm cache         155 MB  cleared
+
+Freed 4.3 GB
+```
+
+### What it removes
+
+| Step | Removed | Kept |
+|---|---|---|
+| Old kernels | every other kernel, with its headers and modules | the running one, the newest of each flavour, any held one, the metapackages |
+| Orphan packages | the libraries `deborphan` lists, purged | |
+| APT cache | downloaded packages, and index files APT makes again | |
+| Rotated logs | `.gz`, `.old` and numbered files in `/var/log` | live logs, and the records in `installer` and `dist-upgrade` |
+| Journal | archived entries older than 7 days | |
+| Trash | every user's, root's included | |
+| User cache | everything in `~/.cache` | folders in use |
+| App caches | caches of Chromium browsers and Electron apps in `~/.config`, and of Flatpak apps | logins, history, settings, extensions, site data; running apps |
+| Snap caches | the same, and each snap's `.cache` | as above; running snaps |
+| Snap revisions | old revisions | the active one, and snaps you disabled |
+| Flatpak runtimes | the ones none of your apps uses | pinned ones |
+| npm cache | all of it | |
+| Cargo sources | unpacked crates and git checkouts | the downloads they are unpacked from |
+| Rust nightlies | every nightly toolchain | the other toolchains |
+
+`--deep` adds:
+
+| Step | Removed |
+|---|---|
+| Go modules | the module cache (`GOMODCACHE`) |
+| Cargo downloads | crate archives and git repositories |
+| Gradle | `caches` and the downloaded Gradle versions |
+| npx and nvm | packages `npx` fetched, and nvm's downloads |
+| Podman images | **every** image no container uses, the ones you built included |
+
+### What it costs afterwards
+
+Apps start a little slower once, and the first build of a Rust project unpacks its sources again. What npm and other tools had kept in their caches (`~/.cache` holds those of pip and Go's builds, for two) is fetched or built again when needed. A web app that works offline has to be opened online once. After `--deep`, the next build needs the network, and an image you built has to be built again.
+
+### Good to know
+
+- A program counts as running when one of your processes has something open in its folder, was started from it or was given it as an argument.
+- A step whose tool is not installed is skipped. One that fails does not stop the others: its line says `FAILED` and why, after what it had removed by then.
+- A purge that would make APT touch any package other than the listed ones is refused.
+- `N left behind` in a cache step means that a program wrote to N of the folders while they were deleted, or that something is mounted there.
+- The space freed is the change in free disk space over the whole run, so another program writing meanwhile shows in it. `--dry-run` adds up sizes instead; it runs without sudo, so it leaves out what only root can read, as other users' trash, and what it says of the journal is an estimate.
+- Exit codes: `0` done · `1` a step failed, or no sudo · `2` wrong usage.
+
+### Install
+
+```bash
+ln -sfn "$PWD/clean-linux" ~/.local/bin/clean-linux
+```
+
+It needs bash and the basic tools every Ubuntu has; `deborphan` is optional (`sudo apt install deborphan`). `tests/clean-linux.sh` tests it in a temporary folder, with stand-ins for `sudo` and the package managers.
 
 ## link-picker
 

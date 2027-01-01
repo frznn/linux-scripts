@@ -5,7 +5,3 @@
 	3. ignore active
 	4. remove list
 		rustup toolchain remove TOOLCHAIN_1 TOOLCHAIN_2 ...
-#Brave
-- Delete all profile caches: 
-  ~/.config/BraveSoftware/BraveBrowser/Profile*/Service Worker/CacheStorage
-  ~/.cache/BraveSoftware/Brave-Browser

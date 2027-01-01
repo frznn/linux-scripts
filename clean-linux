@@ -1,0 +1,666 @@
+#!/bin/bash
+#
+# clean-linux — free disk space on an Ubuntu-family desktop.
+#
+# Runs a fixed list of cleanup steps, each on its own: one that fails, or whose
+# tool is not installed, does not stop the others. The commands' output is
+# hidden; a summary at the end says what each step removed and how much space
+# came back. Nothing is asked, except for the sudo password: --dry-run shows
+# beforehand what would go.
+#
+# Usage: clean-linux [--dry-run] [--deep] [--verbose]
+#   -n, --dry-run   show what would be removed and its size; delete nothing
+#       --deep      also remove what has to be downloaded again when needed: Go
+#                   modules, Cargo's downloads, the Gradle, npx and nvm caches,
+#                   and the Podman images no container uses
+#   -v, --verbose   show the output of every command as it runs
+#   -h, --help      show this help
+#
+# Exit codes: 0 every step done or skipped · 1 a step failed, or no sudo · 2 wrong usage
+#
+# CLEAN_ROOT (for the tests) is put before /home, /root and /var.
+
+set -uo pipefail
+shopt -s nullglob    # a pattern that matches nothing stands for no file
+
+root="${CLEAN_ROOT:-}"
+verbose=0
+dry=0
+deep=0
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+
+# ---- Helpers for the steps --------------------------------------------------
+# A step is a function that runs in a subshell under `set -e`. It calls `report`
+# with what it removed, `nothing` or `skip` where there was no work (both end
+# the step), or fails; the line it prints last is then shown as the reason,
+# after what it reported. A loop goes on past an item that fails, and the step
+# fails at its end with that item's message (`fail_with`).
+#
+# In a dry run a step finds out what it would remove, calls `would` with the
+# size and the text, and ends there. It runs nothing that deletes, and no sudo.
+
+# The result is "<state>|<bytes, in a dry run>|<text>".
+report()  { printf 'done|0|%s\n' "$*" > "$result"; }
+would()   { (( dry )) || return 0; printf 'done|%s|would %s\n' "$1" "${*:2}" > "$result"; exit 0; }
+nothing() { printf 'none|0|%s\n' "${*:-nothing to remove}" > "$result"; exit 0; }
+skip()    { nothing "skipped: $*"; }
+need()    { command -v "$1" > /dev/null || skip "$1 not installed"; }
+fail_with() { echo "$*"; exit 1; }
+one_line() { tr '\n' ' ' | sed 's/ *$//'; }
+
+comma_list() { local IFS=,; sed 's/,/, /g' <<< "$*"; }
+
+# Bytes on disk of the given files and folders, 0 for none.
+size_of() {
+    (( $# )) || { echo 0; return; }
+    du -scxB1 -- "$@" 2> /dev/null | awk 'END { printf "%.0f\n", $1 }' || true
+}
+
+# "671.2 MB" and "1.307GB (100%)" in bytes, one size per line, summed.
+sum_sizes() {
+    awk '{ sub(/\(.*/, ""); gsub(/[^0-9.A-Za-z]/, ""); u = $0; gsub(/[0-9.]/, "", u)
+           m = u ~ /^[kK]/ ? 1e3 : u ~ /^M/ ? 1e6 : u ~ /^G/ ? 1e9 : u ~ /^T/ ? 1e12 : 1
+           sum += ($0 + 0) * m } END { printf "%.0f\n", sum }'
+}
+
+# Run a command whose message is needed if it fails: it is shown as it comes and
+# kept in $output. Appending, since fd 3 may be the log that is being written.
+output=""
+try() {
+    { output=$("$@" 2>&1 < /dev/null | tee -a /dev/fd/3); } 3>&1
+}
+
+# ---- Helpers for caches -----------------------------------------------------
+# A program that runs may not survive the loss of its cache, and would write it
+# back half empty. What a program has open or mapped, runs from, works in or was
+# given as an argument tells that it runs; only the user's own processes can be
+# read, which is enough for the user's own caches. Each path ends in a slash, so
+# that a folder is found by its own name as well as by what is in it.
+
+in_use_paths=""
+find_in_use() {
+    in_use_paths=$({
+        {
+            find /proc/[0-9]*/{fd,cwd,exe} -maxdepth 1 -type l -printf '%l/\n' 2> /dev/null
+            cat /proc/[0-9]*/maps 2> /dev/null | LC_ALL=C grep -ao '/.*' | LC_ALL=C sort -u | sed 's|$|/|'
+        } | LC_ALL=C grep -avE '^/(usr|lib|dev|proc|sys|memfd:)'
+        # An argument of several lines is a script, which may name any path. The
+        # helpers of Chromium's family show all theirs as one, joined by spaces,
+        # which a folder's name can hold as well: so it is kept in each reading.
+        cat /proc/[0-9]*/cmdline 2> /dev/null | tr '\n\0' '\001\n' | LC_ALL=C grep -a / |
+            sed -n $'/\001/d; s|$|/|p; h; s| --|/ --|gp; g; s| |/ |gp'
+    } | LC_ALL=C sort -u) || true
+}
+# The kernel names the real folder, where the one given is behind a link.
+in_use() {  # <folder>
+    grep -qF -e "$1/" -e "$(realpath -m -- "$1")/" <<< "$in_use_paths"
+}
+
+# A step collects what it may delete in `doomed`, one call per program.
+doomed=()
+busy=()
+cleared=0
+collect() {  # <name> <its folder> <paths to delete…>
+    (( $# > 2 )) || return 0
+    if in_use "$2"; then busy+=("$1"); return 0; fi
+    doomed+=("${@:3}")
+    cleared=$(( cleared + 1 ))
+}
+
+# Delete what was collected, but nothing mounted there. A program started
+# meanwhile can write to a folder while it is deleted, which fails with "Directory
+# not empty". That alone is no failure: the summary says how many are left.
+clear_collected() {  # <what is counted, as "apps", or nothing>
+    local note="" what="${1:+ $cleared $1}" errors other path left=0
+    (( ! ${#busy[@]} )) || note="in use: $(comma_list "${busy[@]}")"
+    if (( ! ${#doomed[@]} )); then
+        check_unread
+        nothing "${note:-nothing to remove}"
+    fi
+    if (( dry )); then
+        ( would "$(size_of "${doomed[@]}")" "clear$what${note:+; $note}" )
+        check_unread
+        exit 0
+    fi
+    errors=$(LC_ALL=C rm -rf --one-file-system --preserve-root=all -- "${doomed[@]}" 2>&1) || true
+    [[ -z "$errors" ]] || echo "$errors"
+    for path in "${doomed[@]}"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || left=$(( left + 1 ))
+    done
+    (( ! left )) || note="$left left behind${note:+; $note}"
+    report "cleared$what${note:+; $note}"
+    other=$(grep -vE 'Directory not empty$|different device|preserve-root=all' <<< "$errors") || true
+    [[ -z "$other" ]] || fail_with "$(tail -n 1 <<< "$other")"
+    check_unread
+}
+
+# Print the caches of a Chromium or Electron program, NUL-separated, given the
+# folder it keeps its data in. They are looked for only at their known places, in
+# that folder and its profiles (which hold one of the files tested for): a folder
+# called Cache elsewhere can belong to an extension and be anything.
+chromium_caches() {  # <folder>
+    local dir name
+    for dir in "$1" "$1"/*/ "$1"/*/*/; do
+        dir="${dir%/}"
+        [[ ! -L "$dir" ]] || continue
+        [[ -f "$dir/Preferences" || -f "$dir/Cookies" || -f "$dir/Local State" ]] || continue
+        for name in Cache "Code Cache" GPUCache DawnCache DawnGraphiteCache DawnWebGPUCache \
+            GraphiteDawnCache GrShaderCache ShaderCache "Service Worker/CacheStorage" \
+            CachedData CachedExtensionVSIXs; do
+            [[ ! -d "$dir/$name" || -L "$dir/$name" ]] || printf '%s\0' "$dir/$name"
+        done
+        for name in "$dir"/WebStorage/*/CacheStorage; do
+            [[ -L "$name" ]] || printf '%s\0' "$name"
+        done
+    done
+}
+
+# Print what a folder holds, NUL-separated. It runs where its status is lost, so a
+# folder that cannot be read is noted in a file, for the step to fail by.
+entries() {
+    [[ -d "$1" ]] || return 0
+    find "$1/" -mindepth 1 -maxdepth 1 -print0 || echo "$1" >> "$unread"
+}
+check_unread() { [[ ! -s "$unread" ]] || fail_with "cannot read $(head -n 1 "$unread")"; }
+
+# ---- Helpers for packages ---------------------------------------------------
+
+# Purge the named packages, and only them: apt also removes whatever depends on
+# a package it purges, a kernel metapackage for one, and may install something
+# in its place. Since nobody is asked, a plan that goes further is refused.
+purge_exactly() {  # <what to call them> <package…>
+    local plan extra size text="$1"; shift
+    plan=$(LC_ALL=C apt-get -s purge "$@")
+    extra=$(awk -v asked="$*" '
+        BEGIN { n = split(asked, a, " ")
+                for (i = 1; i <= n; i++) { sub(/:.*/, "", a[i]); ok[a[i]] = 1 } }
+        $1 == "Inst" { print "install " $2 }
+        $1 == "Remv" || $1 == "Purg" { p = $2; sub(/:.*/, "", p)
+                                       if (!(p in ok)) print "remove " $2 }
+    ' <<< "$plan" | sort -u | one_line)
+    if [[ -n "$extra" ]]; then
+        echo "nothing purged: apt would also $extra"
+        return 1
+    fi
+    if (( dry )); then
+        size=$(dpkg-query -W -f '${db:Status-Abbrev} ${Installed-Size}\n' "$@" |
+            awk '$1 == "ii" { kb += $2 } END { printf "%.0f\n", kb * 1024 }')
+        would "$size" "remove $text"
+    fi
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get -y purge "$@"
+    report "removed $text"
+}
+
+# ---- Steps ------------------------------------------------------------------
+
+# Keeps the running kernel and the newest installed one of each flavour, which
+# may be waiting for a reboot. Metapackages carry no kernel version in their
+# name, so they are never in the list. A version with a held package stays whole,
+# since apt cannot remove the rest of it alone.
+clean_kernels() {
+    need dpkg-query
+    local version='[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' running installed keep old
+    [[ "$(uname -r)" =~ ^$version ]] || skip "running kernel not recognised"
+    running="${BASH_REMATCH[0]}"
+
+    # "<state> <version> <flavour> <package>", oldest version first. "ii" is
+    # installed, "rc" removed with its configuration left, and "h…" held. The
+    # common headers of some kernels are named linux-hwe-6.8-headers-<version> or
+    # linux-lowlatency-headers-<version>.
+    installed=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' |
+        sed -nE "s/^(ii|rc|h.) +(linux-(image|headers|modules|[a-z][a-z0-9.-]*-headers)-(.*-)?($version)(-.*)?)\$/\1 \5 _\6 \2/p" |
+        sort -V -k2,2)
+    keep=$(awk '$1 == "ii" && $4 ~ /^linux-image-/ { newest[$3] = $2 }
+                $1 ~ /^h/ { print $2 }
+                END { for (f in newest) print newest[f] }' <<< "$installed" | one_line)
+    [[ -n "$keep" ]] || skip "no installed kernel package found"
+    old=$(awk -v keep="$running $keep" '
+        BEGIN { n = split(keep, k, " "); for (i = 1; i <= n; i++) kept[k[i]] = 1 }
+        NF && !($2 in kept)' <<< "$installed")
+    [[ -n "$old" ]] || nothing
+
+    local packages
+    mapfile -t packages < <(awk '{ print $4 }' <<< "$old")
+    purge_exactly "$(awk '{ print $2 }' <<< "$old" | uniq | one_line)" "${packages[@]}"
+}
+
+clean_orphans() {
+    need deborphan
+    local list packages
+    list=$(deborphan)
+    [[ -n "$list" ]] || nothing
+    mapfile -t packages <<< "$list"
+    purge_exactly "${#packages[@]}: ${packages[*]}" "${packages[@]}"
+}
+
+# No `apt autoremove`: it removes too much (build-essential, for one).
+clean_apt() {
+    need apt-get
+    would "$(size_of "$root"/var/cache/apt/archives/*.deb "$root"/var/cache/apt/*.bin)" "clear"
+    sudo apt-get clean
+    report "cleared"
+}
+
+# Rotated logs only. A service goes on writing to a live log that is deleted, so
+# its space would not come back. A number after a digit is no rotation but part
+# of a name, such as an address. installer and dist-upgrade hold records of the
+# system's packages, not rotated logs. The journal is the next step.
+clean_logs() {
+    local found rotated=("$root/var/log" -regextype posix-extended
+        -type f -regex '.*(\.gz|\.old|[^0-9]\.[0-9]{1,2})'
+        ! -path "$root/var/log/dist-upgrade/*"
+        ! -path "$root/var/log/installer/*" ! -path "$root/var/log/journal/*")
+    if (( dry )); then
+        local files    # a folder only root can read is left out
+        mapfile -d '' files < <(find "${rotated[@]}" -print0 2> /dev/null)
+        (( ${#files[@]} )) || nothing
+        would "$(size_of "${files[@]}")" "remove ${#files[@]} rotated files"
+    fi
+    found=$(sudo find "${rotated[@]}" -print -delete)
+    [[ -n "$found" ]] || nothing
+    echo "$found"
+    report "removed $(wc -l <<< "$found") rotated files"
+}
+
+clean_journal() {
+    need journalctl
+    if (( dry )); then    # journalctl goes by the entries' age; the file's is close
+        local old
+        mapfile -d '' old < <(find "$root/var/log/journal" -name '*@*.journal*' -mtime +7 -print0 2> /dev/null)
+        would "$(size_of "${old[@]}")" "keep the last 7 days"
+    fi
+    sudo journalctl --vacuum-time=7days
+    report "kept the last 7 days"
+}
+
+# Each trash is emptied as the user it belongs to, never as root: a link in
+# somebody's home would otherwise point root at any directory to empty. A folder
+# of root's in /home is nobody's home, and may be open to others, so it is left.
+clean_trash() {
+    local home owner dir found emptied=0 error=""
+    if (( dry )); then    # without sudo, only the user's own can be read
+        local mine
+        mapfile -d '' mine < <(for dir in files info expunged; do entries "$HOME/.local/share/Trash/$dir"; done)
+        check_unread
+        (( ${#mine[@]} )) || nothing "yours is empty; other users' not checked"
+        would "$(size_of "${mine[@]}")" "empty yours; other users' not checked"
+    fi
+    cd /    # find must be able to return to where it started, as any user
+    for home in "$root"/home/* "$root/root"; do
+        [[ -d "$home" ]] || continue
+        owner=$(stat -c %U "$home")
+        [[ "$owner" != root || "$home" == "$root/root" ]] || continue
+        for dir in files info expunged; do
+            dir="$home/.local/share/Trash/$dir"
+            sudo -u "$owner" test -d "$dir" || continue
+            found=$(sudo -u "$owner" find "$dir/" -mindepth 1 -maxdepth 1) ||
+                { error="cannot read $dir"; continue; }
+            [[ -n "$found" ]] || continue
+            if sudo -u "$owner" find "$dir/" -mindepth 1 -maxdepth 1 \
+                -exec rm -rf --one-file-system -- {} +
+            then emptied=1
+            else error="could not empty $dir"
+            fi
+        done
+    done
+    (( ! emptied )) || report "emptied"
+    [[ -z "$error" ]] || fail_with "$error"
+    (( emptied )) || nothing
+}
+
+# A program that has nothing open in its cache at the moment is found by the
+# folder of the same name it keeps its data in, as ~/.mozilla or ~/.config/<name>.
+clean_cache() {
+    local path name folder data
+    find_in_use
+    while IFS= read -r -d '' path; do
+        name="${path##*/}"; folder="$path"
+        for data in "$HOME/.config/$name" "$HOME/.local/share/$name" "$HOME/.$name"; do
+            ! in_use "$data" || folder="$data"
+        done
+        collect "$name" "$folder" "$path"
+    done < <(entries "$HOME/.cache")
+    clear_collected
+}
+
+# The programs that keep their caches beside their settings, and Flatpak's apps.
+clean_apps() {
+    local app name running="" paths
+    find_in_use
+    ! command -v flatpak > /dev/null || running=$(flatpak ps --columns=application) || true
+    for app in "$HOME"/.config/*/; do
+        app="${app%/}"
+        mapfile -d '' paths < <(chromium_caches "$app")
+        collect "${app##*/}" "$app" "${paths[@]}"
+    done
+    for app in "$HOME"/.var/app/*/; do
+        app="${app%/}"; name="${app##*/}"
+        mapfile -d '' paths < <(entries "$app/cache"
+            for dir in "$app"/config/*/; do chromium_caches "${dir%/}"; done)
+        if (( ${#paths[@]} )) && grep -qxF -- "$name" <<< "$running"; then busy+=("$name"); continue; fi
+        collect "$name" "$app" "${paths[@]}"
+    done
+    clear_collected apps
+}
+
+# A snap has a folder for each revision, `current` being a link to one, and one
+# for all. Its programs run from /snap/<name>/, which the end of its folder's path
+# matches as well.
+clean_snap_caches() {
+    local app dir data paths
+    find_in_use
+    for app in "$HOME"/snap/*/; do
+        app="${app%/}"
+        mapfile -d '' paths < <(
+            for dir in "$app"/*/; do
+                dir="${dir%/}"
+                [[ ! -L "$dir" ]] || continue
+                entries "$dir/.cache"
+                for data in "$dir"/*/ "$dir"/.config/*/; do chromium_caches "${data%/}"; done
+            done)
+        collect "${app##*/}" "/snap/${app##*/}" "${paths[@]}"
+    done
+    clear_collected snaps
+}
+
+# Cargo's two trees are one: a build reads both, and holds a lock beside them.
+collect_cargo() {  # <paths to delete…>
+    local part folder="$cargo_home/registry"
+    for part in git .package-cache; do
+        ! in_use "$cargo_home/$part" || folder="$cargo_home/$part"
+    done
+    collect cargo "$folder" "$@"
+}
+
+# The sources Cargo unpacks from the archives and repositories it keeps beside
+# them, and unpacks again, with no download, when a build needs them.
+clean_cargo() {
+    local paths=("$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/*/)
+    find_in_use
+    collect_cargo "${paths[@]%/}"
+    clear_collected
+}
+
+# npm writes a log of each command, this one too, unless told not to.
+npm_cache() {
+    local cache=""
+    ! command -v npm > /dev/null || cache=$(npm config get cache --logs-max=0 --no-update-notifier 2> /dev/null) || true
+    [[ "$cache" == /* ]] || cache="$HOME/.npm"
+    echo "$cache"
+}
+
+clean_npm() {
+    need npm
+    would "$(size_of "$(npm_cache)/_cacache")" "clear"
+    npm cache clean --force
+    report "cleared"
+}
+
+# An old revision is a disabled one of a snap that also has an active one. A
+# snap the user disabled has none: removing its revision would remove the snap.
+clean_snaps() {
+    need snap
+    local list old text name revision removed="" error="" files=()
+    list=$(LC_ALL=C snap list --all)
+    old=$(awk 'NR > 1 { if ($NF ~ /disabled/) disabled[++n] = $1 " " $3; else active[$1] = 1 }
+               END { for (i = 1; i <= n; i++) { split(disabled[i], s, " ")
+                                                if (s[1] in active) print disabled[i] } }' <<< "$list")
+    [[ -n "$old" ]] || nothing
+    text=$(awk '{ print $1 " (" $2 ")" }' <<< "$old" | one_line)
+    while read -r name revision; do
+        files+=("$root/var/lib/snapd/snaps/${name}_$revision.snap")
+    done <<< "$old"
+    would "$(size_of "${files[@]}")" "remove $text"
+    while read -r name revision; do
+        if try sudo snap remove "$name" --revision="$revision"
+        then removed+=" $name ($revision)"
+        else error="${output:-could not remove $name ($revision)}"
+        fi
+    done <<< "$old"
+    [[ -z "$removed" ]] || report "removed$removed"
+    [[ -z "$error" ]] || fail_with "$error"
+}
+
+# Runtimes no app uses any more. The list is made as the user, who sees both the
+# system's apps and their own; root would take a runtime that only an app of the
+# user's needs for unused. It is flatpak's own question, answered with no.
+clean_flatpak() {
+    need flatpak
+    local where listing refs id branch names=() bytes=0 as error=""
+    for where in system user; do
+        listing=$(LC_ALL=C flatpak uninstall --unused "--$where" <<< n 2>&1 | cat) || true
+        refs=$(awk -F '\t' '$1 ~ /^ *[0-9]+\.$/ {
+            for (i = 2; i < NF; i++)
+                if ($i ~ /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$/) { print $i "//" $(i + 1); break } }' <<< "$listing")
+        if [[ -z "$refs" ]]; then
+            grep -q 'Nothing unused' <<< "$listing" || error=$(grep -v '^ *$' <<< "$listing" | tail -n 1)
+            continue
+        fi
+        local list
+        mapfile -t list <<< "$refs"
+        if (( dry )); then
+            bytes=$(( bytes + $(flatpak list "--$where" --columns=application,branch,size |
+                awk -F '\t' -v refs="$refs" 'BEGIN { n = split(refs, r, "\n"); for (i = 1; i <= n; i++) want[r[i]] = 1 }
+                    ($1 "//" $2) in want { print $3 }' | sum_sizes) ))
+        else
+            as=(); [[ "$where" == user ]] || as=(sudo)
+            try "${as[@]}" flatpak uninstall "--$where" -y --noninteractive "${list[@]}" ||
+                { error="${output:-could not remove the unused runtimes}"; continue; }
+        fi
+        names+=("${list[@]}")
+    done
+    if (( ${#names[@]} )); then
+        ( would "$bytes" "remove ${#names[@]}: ${names[*]}" )
+        (( dry )) || report "removed ${#names[@]}: ${names[*]}"
+    fi
+    [[ -z "$error" ]] || fail_with "$error"
+    (( ${#names[@]} )) || nothing
+}
+
+clean_rust() {
+    need rustup
+    local toolchain removed="" error=""
+    local nightlies=("${RUSTUP_HOME:-$HOME/.rustup}"/toolchains/nightly-*)
+    (( ${#nightlies[@]} )) || nothing
+    would "$(size_of "${nightlies[@]}")" "remove ${nightlies[*]##*/}"
+    for toolchain in "${nightlies[@]}"; do
+        if try rustup toolchain remove "${toolchain##*/}"
+        then removed+=" ${toolchain##*/}"
+        else error="${output:-could not remove ${toolchain##*/}}"
+        fi
+    done
+    [[ -z "$removed" ]] || report "removed$removed"
+    [[ -z "$error" ]] || fail_with "$error"
+}
+
+# ---- Steps of --deep --------------------------------------------------------
+
+deep_go() {
+    need go
+    local cache
+    cache=$(GOTOOLCHAIN=local go env GOMODCACHE)
+    [[ -n "$cache" && -n "$(entries "$cache" | tr '\0' '\n')" ]] || nothing
+    find_in_use
+    ! in_use "$cache" || nothing "in use: go"
+    would "$(size_of "$cache")" "clear"
+    GOTOOLCHAIN=local go clean -modcache    # its files are read-only, which rm cannot delete
+    report "cleared"
+}
+
+deep_cargo() {
+    local paths=("$cargo_home"/registry/cache/*/ "$cargo_home"/git/db/*/)
+    find_in_use
+    collect_cargo "${paths[@]%/}"
+    clear_collected
+}
+
+# Not ~/.gradle as a whole: it also holds settings and the JDKs Gradle installed.
+deep_gradle() {
+    local home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+    local paths=("$home"/caches/ "$home"/wrapper/dists/)
+    find_in_use
+    collect gradle "$home" "${paths[@]%/}"
+    clear_collected
+}
+
+# Each package npx fetched has a folder of its own, and may be a running server.
+deep_node() {
+    local path npm
+    npm=$(npm_cache)
+    find_in_use
+    for path in "$npm"/_npx/*/ "${NVM_DIR:-$HOME/.nvm}"/.cache/*/; do
+        path="${path%/}"
+        collect "${path##*/}" "$path" "$path"
+    done
+    clear_collected
+}
+
+# Any podman command sets up its folders where there are none, which a dry run must
+# not do, and where there are none there is no image either.
+podman_used() { [[ -d "$HOME/.local/share/containers" || -f "$HOME/.config/containers/storage.conf" ]]; }
+
+deep_podman() {
+    need podman
+    podman_used || nothing
+    local size removed
+    size=$(podman system df --format '{{.Type}}|{{.Reclaimable}}' | sed -n 's/^Images|//p' | sum_sizes)
+    (( size )) || nothing
+    would "$size" "remove the images no container uses"
+    removed=$(podman image prune --all --force)
+    echo "$removed"
+    report "removed the images no container uses"
+}
+
+# ---- Running the steps ------------------------------------------------------
+
+# Free bytes on the filesystems a step can free space on, each counted once.
+# Measuring the disk covers every step the same way; another program that writes
+# meanwhile shows in the figure.
+measured=(/ /boot /var /home "$HOME" "$cargo_home" "${RUSTUP_HOME:-$HOME/.rustup}"
+    "${GRADLE_USER_HOME:-$HOME/.gradle}" "${NVM_DIR:-$HOME/.nvm}")
+free_bytes() {
+    sync -f "${measured[@]}" 2> /dev/null
+    df -B1 --output=source,avail "${measured[@]}" 2> /dev/null |
+        awk 'NR > 1 && !seen[$1]++ { sum += $2 } END { printf "%.0f\n", sum }'
+}
+
+human() {
+    awk -v b="$1" 'BEGIN {
+        if (b >= 1e9)      printf "%.1f GB", b / 1e9
+        else if (b >= 1e6) printf "%.0f MB", b / 1e6
+        else               printf "%.0f kB", b / 1e3 }'
+}
+
+summary=()
+failed=0
+would_free=0
+
+run_step() {  # <name> <function>
+    local name="$1" step="$2" before="$free_now" freed=0 status state="" text="" size=""
+    : > "$result"; : > "$unread"
+    if (( verbose )); then
+        printf '\n== %s\n' "$name"
+        ( set -e; "$step" ) 2>&1 | tee "$log"
+        status=${PIPESTATUS[0]}
+    else
+        [[ -t 1 ]] && printf '\r\033[K%s…' "$name"
+        : > "$log"
+        ( set -e; "$step" ) >> "$log" 2>&1
+        status=$?
+        [[ -t 1 ]] && printf '\r\033[K'
+    fi
+
+    IFS='|' read -r state freed text < "$result"
+    if (( status != 0 )); then
+        failed=1
+        state=failed
+        text="${text:+$text; }FAILED: $(grep -v '^[[:space:]]*$' "$log" | tail -n 1 | tr -d '[:cntrl:]')"
+    fi
+    # A dry run adds up what the steps found. Otherwise the disk tells, also of a
+    # step that failed half-way.
+    if (( dry )); then
+        would_free=$(( would_free + ${freed:-0} ))
+    else
+        free_now=$(free_bytes)
+        freed=$(( free_now - before ))
+    fi
+    if [[ "$state" != none ]] && (( freed > 0 )); then
+        size=$(human "$freed")
+    fi
+    summary+=("$(printf '%-16s %8s  %s' "$name" "$size" "$text")")
+}
+
+usage() { sed -n '3,/^# Exit codes/{s/^# \{0,1\}//;p}' "$0"; }
+
+for arg in "$@"; do
+    case "$arg" in
+        -n|--dry-run) dry=1 ;;
+        --deep) deep=1 ;;
+        -v|--verbose) verbose=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "clean-linux: unknown option '$arg' (see --help)" >&2; exit 2 ;;
+    esac
+done
+
+# As root, $HOME and the caches would be root's.
+if (( EUID == 0 )); then
+    echo "clean-linux: run it as your own user, without sudo; it asks for the password itself" >&2
+    exit 2
+fi
+if (( ! dry )) && ! sudo -v; then
+    echo "clean-linux: nothing was cleaned: sudo is needed for packages and logs" >&2
+    exit 1
+fi
+
+work_dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$work_dir"' EXIT
+trap 'exit 130' INT TERM
+log="$work_dir/log"
+result="$work_dir/result"
+unread="$work_dir/unread"
+cd "$HOME" || exit 1    # npm and rustup read settings from the current directory
+
+measured+=("$(npm_cache)")
+if (( deep )); then
+    ! command -v podman > /dev/null || ! podman_used || measured+=("$(podman info --format '{{.Store.GraphRoot}}' 2> /dev/null)")
+    ! command -v go > /dev/null || measured+=("$(GOTOOLCHAIN=local go env GOMODCACHE 2> /dev/null)")
+fi
+free_start=$(free_bytes)
+free_now=$free_start
+run_step "Old kernels"     clean_kernels
+run_step "Orphan packages" clean_orphans
+run_step "APT cache"       clean_apt
+run_step "Rotated logs"    clean_logs
+run_step "Journal"         clean_journal
+run_step "Trash"           clean_trash
+run_step "User cache"      clean_cache
+run_step "App caches"      clean_apps
+run_step "Snap caches"     clean_snap_caches
+run_step "Snap revisions"  clean_snaps
+run_step "Flatpak runtimes" clean_flatpak
+run_step "npm cache"       clean_npm
+run_step "Cargo sources"   clean_cargo
+run_step "Rust nightlies"  clean_rust
+if (( deep )); then
+    run_step "Go modules"      deep_go
+    run_step "Cargo downloads" deep_cargo
+    run_step "Gradle"          deep_gradle
+    run_step "npx and nvm"     deep_node
+    run_step "Podman images"   deep_podman
+fi
+
+(( verbose )) && printf '\n== Summary\n'
+printf '%s\n' "${summary[@]}"
+if (( dry )); then
+    printf '\nWould free about %s. Nothing was deleted.\n' "$(human "$would_free")"
+    exit "$failed"
+fi
+# The net change of the whole run, so it can differ from the sum of the steps.
+freed=$(( free_now - free_start ))
+if (( freed >= 0 )); then printf '\nFreed %s\n' "$(human "$freed")"
+else printf '\nFreed nothing: other programs wrote %s more than was removed\n' "$(human "$(( -freed ))")"
+fi
+if (( failed )); then
+    echo "Some steps failed; --verbose shows their whole output."
+    exit 1
+fi
