@@ -4,9 +4,6 @@
 Full pass to update the repo for the current box (Pop!_OS 24.04, COSMIC, flatpak-first, no snap).
 
 ### Bugs / correctness
-- [ ] `cleanup/clean.sh` — defines `remove_old_kernels()` then calls `sudo remove_old_kernels`; sudo
-      can't run a shell function, so kernel purge silently no-ops. Also Pop manages kernels via
-      `kernelstub` — rework carefully or drop.
 - [ ] `utils/github/getFirstCommit.sh` & `getNewRepos.sh` — take the GitHub token as a **CLI argument**
       (leaks into shell history / process list). Rework to read from `pass`/env. `getNewRepos` also has
       a broken `H2` header workaround.
@@ -14,8 +11,6 @@ Full pass to update the repo for the current box (Pop!_OS 24.04, COSMIC, flatpak
 ### Stale on this box
 - [ ] `setup/*.sh` (ubuntu20/22) — GNOME + snap-removal + `apt-key` era; rewrite for Pop 24.04 / COSMIC
       or archive.
-- [ ] `cleanup/clean-sw.sh` — snap + spotify-snap-cache paths are moot (flatpak now); keep the
-      npm/rust-nightly bits.
 - [ ] `cleanup/remove-docs.sh` — too aggressive for a dev box (strips man/info); reconsider.
 - [ ] `utils/makeWebApp.sh` — built on `nativefier` (deprecated); rewrite against `firefoxpwa` or
       `chromium --app=`.

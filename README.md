@@ -132,6 +132,20 @@ Keeps Discord current: it is installed from a downloaded `.deb` with no apt repo
 will ever offer an update. `--check` reports without installing; `--no-notify` additionally
 suppresses the desktop notification, for callers that report for themselves (`update-all`).
 
+## clean
+
+Frees disk space on an Ubuntu-family desktop: `cleanup/clean.sh`, run as your own user (it asks for the sudo password itself). The commands' output is hidden; a summary at the end names what each step removed, the space it freed and any step that failed. `--verbose` shows the output as it runs.
+
+**It asks for no confirmation.** What it removes:
+
+- every kernel but the running one, the newest installed of each flavour and any held one, with its headers and modules
+- orphaned libraries (`deborphan`), purged
+- the APT cache, rotated logs in `/var/log`, and journal entries older than 7 days
+- every user's trash, root's included, and everything in your `~/.cache`
+- the npm cache, old snap revisions, the Spotify snap's cache and Rust nightly toolchains
+
+A step whose tool is not installed is skipped. A purge that would make APT touch any other package is refused. The space freed is the change in free disk space, so a program writing meanwhile shows in it. Exit codes: `0` done · `1` a step failed, or no sudo · `2` wrong usage.
+
 ## link-picker
 
 Per-click browser/profile chooser for opening links. Registers as the default web browser, then prompts for a browser and one of its profiles via `yad`. Each profile list ends with **Guest** (Chromium-family browsers) or **Private** (Firefox-family); when a Firefox-family browser is already running, its list offers **Running window** and **Private**.
